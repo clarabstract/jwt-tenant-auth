@@ -1,0 +1,37 @@
+{
+  "name": "jwt-tenant-auth",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Turns a request's bearer token into the caller it speaks for: verifies the JWT against a list of trusted issuers and picks the one tenant the request runs in",
+  "type": "module",
+  "engines": {
+    "node": ">=22.15"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    },
+    "./local-issuer": {
+      "types": "./dist/local-issuer.d.ts",
+      "default": "./dist/local-issuer.js"
+    }
+  },
+  "files": [
+    "dist"
+  ],
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc -p tsconfig.json",
+    "test": "npm run build && npm run typecheck && node --test \"test/**/*.test.ts\"",
+    "test:unit": "node --test \"test/unit/*.test.ts\""
+  },
+  "dependencies": {
+    "jose": "6.2.19"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.7",
+    "typescript": "6.0.3"
+  }
+}
