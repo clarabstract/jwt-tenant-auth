@@ -130,7 +130,7 @@ Rules, each of which refuses the whole token as unauthenticated when broken:
   from the `keysUrl` of a listed issuer.
 - `aud` must contain the service's audience; `exp` is required and must be
   in the future; `nbf`, if present, must not be. No clock tolerance.
-- Verification uses [jose](https://github.com/panva/jose) 6.2.19
+- Verification uses [jose](https://github.com/panva/jose) 6.2.19 or a later 6.x (a caret range, so fixes arrive with `npm update`)
   (`jwtVerify`, `createLocalJWKSet`).
 
 ### Key fetching
