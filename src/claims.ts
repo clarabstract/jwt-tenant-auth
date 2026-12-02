@@ -8,14 +8,14 @@ export const CLAIM_NAMES = {
   defaultTenant: 'default_tenant',
 } as const;
 
-// Roles are matched against role names a GraphQL schema declares, so only
-// GraphQL names can ever match. Anything else in a token is an issuer bug
-// and refuses the token rather than being dropped quietly.
-const ROLE_NAME = /^[_A-Za-z][_0-9A-Za-z]*$/;
+// Role names are handed on as written, whatever they look like: the runner
+// keeps only the ones its schema declares, so an odd name is dropped there
+// and never makes the token invalid here. A non-string entry in a role list
+// can't be a role name and is dropped. There is no cap on roles per tenant;
+// the token's length cap bounds them.
 // RFC 6749 scope-token: printable ASCII except space, double quote and backslash.
 const SCOPE_NAME = /^[\x21\x23-\x5B\x5D-\x7E]+$/;
 const MAX_TENANTS = 1000;
-const MAX_ROLES_PER_TENANT = 100;
 const MAX_SCOPES = 100;
 
 /**
@@ -75,38 +75,65 @@ export interface TokenIdentity {
   scopes: readonly string[];
 }
 
-/** Validates what a mapper pulled out. Returns undefined if anything is off, which refuses the token. */
-export function validateClaims(mapped: MappedClaims): TokenIdentity | undefined {
-  if (!mapped || typeof mapped !== 'object') return undefined;
+/**
+ * What validating a mapper's output found, in the order it is checked:
+ * no internal user ID (whatever else the token holds), then claims of the
+ * wrong shape, then no tenant, then a default the token doesn't list.
+ */
+export type ClaimsCheck =
+  | { kind: 'ok'; identity: TokenIdentity }
+  /** No internal user ID: unauthenticated. */
+  | { kind: 'noUser' }
+  /** A claim of the wrong shape: unauthenticated. */
+  | { kind: 'malformed' }
+  /** A user, but no tenant: not allowed. */
+  | { kind: 'noTenant' }
+  /** A default tenant the token doesn't list: not allowed. */
+  | { kind: 'strayDefault' };
+
+/** Validates what a mapper pulled out. */
+export function validateClaims(mapped: MappedClaims): ClaimsCheck {
+  if (!mapped || typeof mapped !== 'object') return { kind: 'noUser' };
   const { userId, tenants, defaultTenant, scopes } = mapped;
 
-  if (!isWireId(userId)) return undefined;
+  // Checked first: without a user nothing else in the token matters.
+  if (!isWireId(userId)) return { kind: 'noUser' };
 
-  if (!isPlainJsonObject(tenants)) return undefined;
-  const entries = Object.entries(tenants);
-  if (entries.length > MAX_TENANTS) return undefined;
   const tenantMap = new Map<string, readonly string[]>();
-  for (const [tenantId, roles] of entries) {
-    if (!isWireId(tenantId)) return undefined;
-    if (!Array.isArray(roles) || roles.length > MAX_ROLES_PER_TENANT) return undefined;
-    if (!roles.every((r) => typeof r === 'string' && ROLE_NAME.test(r))) return undefined;
-    tenantMap.set(tenantId, Object.freeze([...new Set(roles as string[])]));
+  // No tenants claim at all means the token lists no tenant.
+  if (tenants !== undefined) {
+    if (!isPlainJsonObject(tenants)) return { kind: 'malformed' };
+    const entries = Object.entries(tenants);
+    if (entries.length > MAX_TENANTS) return { kind: 'malformed' };
+    for (const [tenantId, roles] of entries) {
+      if (!isWireId(tenantId)) return { kind: 'malformed' };
+      if (!Array.isArray(roles)) return { kind: 'malformed' };
+      const names = roles.filter((r): r is string => typeof r === 'string');
+      tenantMap.set(tenantId, Object.freeze([...new Set(names)]));
+    }
   }
-
-  if (defaultTenant !== undefined && !(isWireId(defaultTenant) && tenantMap.has(defaultTenant))) return undefined;
 
   let scopeList: string[] = [];
   if (scopes !== undefined) {
-    if (!Array.isArray(scopes) || scopes.length > MAX_SCOPES) return undefined;
-    if (!scopes.every((s) => typeof s === 'string' && SCOPE_NAME.test(s))) return undefined;
+    if (!Array.isArray(scopes) || scopes.length > MAX_SCOPES) return { kind: 'malformed' };
+    if (!scopes.every((s) => typeof s === 'string' && SCOPE_NAME.test(s))) return { kind: 'malformed' };
     scopeList = [...new Set(scopes as string[])];
   }
 
+  if (tenantMap.size === 0) return { kind: 'noTenant' };
+  // Any default that isn't a tenant the token lists, malformed ones included.
+  if (defaultTenant !== undefined && !(typeof defaultTenant === 'string' && tenantMap.has(defaultTenant))) {
+    return { kind: 'strayDefault' };
+  }
+
   return {
-    userId,
-    tenants: tenantMap,
-    defaultTenant: defaultTenant as string | undefined,
-    scopes: Object.freeze(scopeList),
+    kind: 'ok',
+    identity: {
+      userId,
+      tenants: tenantMap,
+      defaultTenant: defaultTenant as string | undefined,
+      scopes: Object.freeze(scopeList),
+    },
   };
 }
 

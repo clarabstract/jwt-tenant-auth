@@ -2,7 +2,9 @@
 export interface Caller {
   userId: string;
   tenantId: string;
+  /** Every role name the token lists for this tenant, as written. The runner drops the ones its schema doesn't declare. */
   roles: readonly string[];
+  /** Every scope the token grants, as written (no case folding). */
   scopes: readonly string[];
 }
 
@@ -16,13 +18,25 @@ export interface RequestHeaders {
 }
 
 export interface TokenCheck {
-  /** Verifies the bearer token and picks the tenant the request runs in. */
+  /** Verifies the bearer token and picks the tenant the request runs in: the one the Tenant-Id header names, else the token's default, else its only tenant. */
   authenticate(headers: RequestHeaders): Promise<AuthenticateResult>;
-  /** The same token check, then the caller in `tenantId` if the token lists it. The tenant header is ignored. */
+  /**
+   * The same token check, then the caller in `tenantId` if the token lists it
+   * (for an MCP tool call's tenant argument). If the Tenant-Id header is
+   * malformed or names a different tenant, the result is `badInput`.
+   */
   authenticateInTenant(headers: RequestHeaders, tenantId: string): Promise<AuthenticateResult>;
   /** The `iss` values this check accepts, in settings order. */
   readonly trustedIssuers: readonly string[];
+  /** The mode the check runs in, after resolving the `mode` setting. */
+  readonly mode: RunMode;
 }
+
+/**
+ * `development` or `test` only when the `mode` setting is exactly that
+ * string; anything else, including no setting, is `production`.
+ */
+export type RunMode = 'development' | 'test' | 'production';
 
 /**
  * What a claims mapper pulls out of a verified token's payload. Values are
@@ -32,7 +46,7 @@ export interface TokenCheck {
 export interface MappedClaims {
   /** The internal user ID, never the provider's `sub`. */
   userId: unknown;
-  /** A JSON object from tenant ID to an array of role names. */
+  /** A JSON object from tenant ID to an array of role names, or undefined for none. */
   tenants: unknown;
   /** The tenant ID the token marks as the default, or undefined. */
   defaultTenant: unknown;
@@ -50,7 +64,7 @@ export type ClaimsMapper = (payload: Readonly<Record<string, unknown>>) => Mappe
 export type ClaimsMapping = { provider: 'auth0'; namespace: string } | ClaimsMapper;
 
 export interface TrustedIssuer {
-  /** The exact `iss` value of this issuer's tokens, e.g. `https://example.eu.auth0.com/`. */
+  /** The exact `iss` value of this issuer's tokens, e.g. `https://example.eu.auth0.com/`. Compared as written. */
   issuer: string;
   /** Where the issuer publishes its signing keys (a JWK Set), e.g. `https://example.eu.auth0.com/.well-known/jwks.json`. */
   keysUrl: string;
@@ -58,10 +72,19 @@ export interface TrustedIssuer {
 }
 
 export interface TokenCheckSettings {
-  /** The service's audience; a token must list it in `aud`. */
+  /** The service's one audience (the host passes its MCP endpoint's address); a token's `aud` must be it or a list containing it. */
   audience: string;
   /** At least one. Keys are only ever fetched from these. */
   trustedIssuers: readonly TrustedIssuer[];
-  /** The header a request names its tenant with. Default `X-Tenant-Id`. */
-  tenantHeader?: string;
+  /**
+   * Exactly `'development'` or `'test'` also allows an issuer and key URL
+   * over plain http to a loopback IP address (the local issuer). Any other
+   * value, or none, is production: https only. This package never reads
+   * the environment for it.
+   */
+  mode?: string;
+  /** Milliseconds since the epoch. For tests; default `Date.now`. */
+  now?: () => number;
+  /** For tests (a fake key server); default the global `fetch`. */
+  fetch?: typeof fetch;
 }

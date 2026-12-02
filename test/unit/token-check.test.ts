@@ -12,21 +12,17 @@ let b: LocalIssuer; // trusted, ES256, different namespace
 let c: LocalIssuer; // not trusted
 
 before(async () => {
-  a = await startLocalIssuer({ algorithm: 'RS256', namespace: 'https://a.example.test/claims/' });
-  b = await startLocalIssuer({ algorithm: 'ES256' });
-  c = await startLocalIssuer({ algorithm: 'RS256', namespace: 'https://a.example.test/claims/' });
+  a = await startLocalIssuer({ mode: 'test', algorithm: 'RS256', namespace: 'https://a.example.test/claims/' });
+  b = await startLocalIssuer({ mode: 'test', algorithm: 'ES256' });
+  c = await startLocalIssuer({ mode: 'test', algorithm: 'RS256', namespace: 'https://a.example.test/claims/' });
 });
 
 after(async () => {
   await Promise.all([a.close(), b.close(), c.close()]);
 });
 
-function newCheck(tenantHeader?: string): TokenCheck {
-  return createTokenCheck({
-    audience: AUDIENCE,
-    trustedIssuers: [a.trustedIssuer, b.trustedIssuer],
-    ...(tenantHeader ? { tenantHeader } : {}),
-  });
+function newCheck(): TokenCheck {
+  return createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [a.trustedIssuer, b.trustedIssuer] });
 }
 
 const user = wireId();
@@ -345,9 +341,9 @@ describe('key rotation and the refetch limit', () => {
 
   it('picks up a rotated key, refetching at most once every 30 seconds', async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const issuer = await startLocalIssuer({ algorithm: 'ES256' });
+    const issuer = await startLocalIssuer({ mode: 'test', algorithm: 'ES256' });
     try {
-      const check = createTokenCheck({ audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
+      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
       const issue = () => issuer.issueToken(request());
       assertCaller(await check.authenticate(bearer(await issue())));
       assert.equal(issuer.keyFetches, 1);
@@ -377,9 +373,9 @@ describe('key rotation and the refetch limit', () => {
 
   it('makes at most one fetch for a flood of made-up key IDs', async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const issuer = await startLocalIssuer({ algorithm: 'ES256' });
+    const issuer = await startLocalIssuer({ mode: 'test', algorithm: 'ES256' });
     try {
-      const check = createTokenCheck({ audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
+      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
       assertCaller(await check.authenticate(bearer(await issuer.issueToken(request()))));
       t.mock.timers.tick(30_000);
       const fakes = await Promise.all(
@@ -395,9 +391,9 @@ describe('key rotation and the refetch limit', () => {
 
   it('stops accepting a retired key once the keys are refreshed', async (t) => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
-    const issuer = await startLocalIssuer({ algorithm: 'ES256' });
+    const issuer = await startLocalIssuer({ mode: 'test', algorithm: 'ES256' });
     try {
-      const check = createTokenCheck({ audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
+      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
       const oldKey = issuer.currentKeyId;
       assertCaller(await check.authenticate(bearer(await issuer.issueToken(request({ expiresIn: 3600 })))));
       await issuer.rotateKey({ retire: true });
@@ -413,11 +409,11 @@ describe('key rotation and the refetch limit', () => {
   });
 
   it("throws, rather than refusing the caller, when a trusted issuer's keys can't be fetched", async () => {
-    const gone = await startLocalIssuer();
+    const gone = await startLocalIssuer({ mode: 'test' });
     const trusted = gone.trustedIssuer;
     const token = await gone.issueToken(request());
     await gone.close();
-    const check = createTokenCheck({ audience: AUDIENCE, trustedIssuers: [trusted] });
+    const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [trusted] });
     await assert.rejects(check.authenticate(bearer(token)), IssuerKeysUnavailableError);
     // Within the cooldown it throws again without trying.
     await assert.rejects(check.authenticate(bearer(token)), /cooldown|under 30 s/);
@@ -433,12 +429,27 @@ describe('claims about the caller', () => {
   const ns = 'https://a.example.test/claims/';
 
   it('refuses a token with no internal user ID, even when sub is a wire-form ID', async () => {
-    assertRefused(await withClaims({ [`${ns}user_id`]: undefined, sub: wireId() }), 'unauthenticated');
+    assertRefused(await withClaims({ [`${ns}user_id`]: undefined, sub: wireId() }), 'unauthenticated', /no user/);
+  });
+
+  it('checks for the user first: no user is unauthenticated whatever else the token holds', async () => {
+    const noUser = { [`${ns}user_id`]: undefined };
+    for (const extra of [
+      {},
+      { [`${ns}tenants`]: undefined, [`${ns}default_tenant`]: undefined },
+      { [`${ns}tenants`]: {}, [`${ns}default_tenant`]: undefined },
+      { [`${ns}default_tenant`]: wireId() },
+      { [`${ns}tenants`]: 'junk' },
+      { scope: 42 },
+    ]) {
+      assertRefused(await withClaims({ ...noUser, ...extra }), 'unauthenticated', /no user/);
+      assertRefused(await withClaims({ ...noUser, ...extra }, { 'Tenant-Id': 'junk' }), 'unauthenticated', /no user/);
+    }
   });
 
   it('refuses a malformed user ID', async () => {
     for (const userId of [user.toUpperCase(), `${user}x`, user.slice(1), 'u'.repeat(26), `8${user.slice(1)}`, 42, null, [user], { id: user }]) {
-      assertRefused(await withClaims({ [`${ns}user_id`]: userId }), 'unauthenticated', /not valid/);
+      assertRefused(await withClaims({ [`${ns}user_id`]: userId }), 'unauthenticated', /no user/);
     }
   });
 
@@ -447,22 +458,39 @@ describe('claims about the caller', () => {
   });
 
   it('refuses a tenants claim of the wrong JSON type', async () => {
-    for (const tenants of [undefined, null, [], [home], home, 1, true, { [home]: 'ADMIN' }, { [home]: null }, { [home]: {} }, { [home]: [1] }, { [home]: [['ADMIN']] }, { [home]: [null] }]) {
+    for (const tenants of [null, [], [home], home, 1, true, { [home]: 'ADMIN' }, { [home]: null }, { [home]: {} }]) {
       assertRefused(await withClaims({ [`${ns}tenants`]: tenants, [`${ns}default_tenant`]: undefined }), 'unauthenticated');
     }
   });
 
-  it('refuses malformed tenant IDs and role names in the tenants map', async () => {
+  it('refuses malformed tenant IDs in the tenants map', async () => {
     for (const tenants of [
       { [home.toUpperCase()]: ['ADMIN'] },
       { 'not-an-id': ['ADMIN'] },
-      { [home]: ['ADMIN,OWNER'] },
-      { [home]: [''] },
-      { [home]: ['admin role'] },
       { [home]: ['ADMIN'], '': ['MEMBER'] },
     ]) {
       assertRefused(await withClaims({ [`${ns}tenants`]: tenants, [`${ns}default_tenant`]: undefined }), 'unauthenticated');
     }
+  });
+
+  it('hands on role names of any shape as written, and never refuses a token over one', async () => {
+    const odd = ['ADMIN,OWNER', '', 'admin role', 'with-dash', '1st', 'émoji🙂', '__proto__', 'constructor', 'x'.repeat(500), 'Member', 'MEMBER'];
+    const result = await withClaims({ [`${ns}tenants`]: { [home]: odd } });
+    assertCaller(result);
+    assert.deepEqual(result.caller.roles, odd);
+  });
+
+  it('accepts any number of roles in a tenant', async () => {
+    const many = Array.from({ length: 300 }, (_, i) => `R${i}`);
+    const result = await withClaims({ [`${ns}tenants`]: { [home]: many } });
+    assertCaller(result);
+    assert.equal(result.caller.roles.length, 300);
+  });
+
+  it('drops entries in a role list that are not strings, rather than refusing the token', async () => {
+    const result = await withClaims({ [`${ns}tenants`]: { [home]: [1, null, ['ADMIN'], { r: 1 }, 'MEMBER'] } });
+    assertCaller(result);
+    assert.deepEqual(result.caller.roles, ['MEMBER']);
   });
 
   it('refuses prototype-pollution keys in the tenants map, and pollutes nothing', async () => {
@@ -470,7 +498,7 @@ describe('claims about the caller', () => {
       const tenants = JSON.parse(`{${JSON.stringify(key)}: ["ADMIN"], ${JSON.stringify(home)}: ["MEMBER"]}`);
       const token = await a.signToken(validPayload(a, { [`${ns}tenants`]: tenants }));
       for (const tenantHeader of [undefined, key, home]) {
-        const result = await newCheck().authenticate(bearer(token, tenantHeader ? { 'x-tenant-id': tenantHeader } : {}));
+        const result = await newCheck().authenticate(bearer(token, tenantHeader ? { 'tenant-id': tenantHeader } : {}));
         assertRefused(result, 'unauthenticated');
       }
     }
@@ -478,9 +506,20 @@ describe('claims about the caller', () => {
     assert.equal(Object.prototype.hasOwnProperty.call(Object.prototype, '0'), false);
   });
 
-  it('refuses a default tenant that is malformed or not in the tenants map', async () => {
+  it('refuses a default tenant the token does not list, malformed ones included, as not allowed', async () => {
     for (const defaultTenant of [wireId(), home.toUpperCase(), '', null, 1, [home]]) {
-      assertRefused(await withClaims({ [`${ns}default_tenant`]: defaultTenant }), 'unauthenticated');
+      assertRefused(await withClaims({ [`${ns}default_tenant`]: defaultTenant }), 'notAllowed', /default tenant/);
+      // Even when the request names a tenant the token does list.
+      assertRefused(await withClaims({ [`${ns}default_tenant`]: defaultTenant }, { 'Tenant-Id': home }), 'notAllowed', /default tenant/);
+    }
+  });
+
+  it('refuses a token with a user but no tenants claim, or an empty one, as not allowed', async () => {
+    for (const tenants of [undefined, {}]) {
+      const claims = { [`${ns}tenants`]: tenants, [`${ns}default_tenant`]: undefined };
+      assertRefused(await withClaims(claims), 'notAllowed', /no tenant/);
+      assertRefused(await withClaims(claims, { 'Tenant-Id': home }), 'notAllowed', /no tenant/);
+      assertRefused(await withClaims(claims, { 'Tenant-Id': 'junk' }), 'notAllowed', /no tenant/);
     }
   });
 
@@ -496,28 +535,34 @@ describe('claims about the caller', () => {
     assert.deepEqual(result.caller.roles, ['MEMBER']);
     assert.deepEqual(result.caller.scopes, ['a', 'b']);
   });
+
+  it('hands on scopes exactly as granted, with no case folding', async () => {
+    const result = await withClaims({ scope: 'wishlist:read Wishlist:Write' });
+    assertCaller(result);
+    assert.deepEqual(result.caller.scopes, ['wishlist:read', 'Wishlist:Write']);
+  });
 });
 
 describe('the tenant the request runs in', () => {
-  async function auth(tokenRequest: Partial<LocalTokenRequest>, extra: Record<string, string> = {}, tenantHeader?: string) {
-    return newCheck(tenantHeader).authenticate(bearer(await a.issueToken(request(tokenRequest)), extra));
+  async function auth(tokenRequest: Partial<LocalTokenRequest>, extra: Record<string, string> = {}) {
+    return newCheck().authenticate(bearer(await a.issueToken(request(tokenRequest)), extra));
   }
 
   it('runs in the tenant the header names, with its roles', async () => {
-    const result = await auth({}, { 'X-Tenant-Id': work });
+    const result = await auth({}, { 'Tenant-Id': work });
     assertCaller(result);
     assert.equal(result.caller.tenantId, work);
     assert.deepEqual(result.caller.roles, ['MEMBER']);
   });
 
   it('accepts the header in uppercase and gives the tenant in lowercase', async () => {
-    const result = await auth({}, { 'x-tenant-id': work.toUpperCase() });
+    const result = await auth({}, { 'tenant-id': work.toUpperCase() });
     assertCaller(result);
     assert.equal(result.caller.tenantId, work);
   });
 
   it('refuses a named tenant the token does not list as not allowed', async () => {
-    assertRefused(await auth({}, { 'X-Tenant-Id': wireId() }), 'notAllowed');
+    assertRefused(await auth({}, { 'Tenant-Id': wireId() }), 'notAllowed');
   });
 
   it('refuses a malformed tenant header as bad input', async () => {
@@ -532,7 +577,7 @@ describe('the tenant the request runs in', () => {
       'constructor',
       'toString',
     ]) {
-      assertRefused(await auth({}, { 'X-Tenant-Id': value }), 'badInput');
+      assertRefused(await auth({}, { 'Tenant-Id': value }), 'badInput');
     }
   });
 
@@ -540,14 +585,14 @@ describe('the tenant the request runs in', () => {
     const token = await a.issueToken(request());
     // Untrimmed, and a Kelvin sign (U+212A), which lowercases to an ASCII "k".
     for (const tenant of [` ${home}`, `${home.slice(0, -1)}K`, `${home.slice(0, -1)}İ`]) {
-      const values: Record<string, string> = { authorization: `Bearer ${token}`, 'x-tenant-id': tenant };
+      const values: Record<string, string> = { authorization: `Bearer ${token}`, 'tenant-id': tenant };
       const result = await newCheck().authenticate({ get: (name) => values[name.toLowerCase()] ?? null });
       assertRefused(result, 'badInput');
     }
   });
 
   it('checks the token before the tenant header', async () => {
-    assertRefused(await newCheck().authenticate(headers({ 'X-Tenant-Id': 'junk' })), 'unauthenticated');
+    assertRefused(await newCheck().authenticate(headers({ 'Tenant-Id': 'junk' })), 'unauthenticated');
   });
 
   it('runs in the default tenant when none is named', async () => {
@@ -571,16 +616,27 @@ describe('the tenant the request runs in', () => {
     assertRefused(await auth({ tenants: {}, defaultTenant: undefined }), 'notAllowed');
   });
 
+  it('refuses a named tenant the token does not list as not allowed, even with a default', async () => {
+    assertRefused(await auth({ defaultTenant: home }, { 'Tenant-Id': wireId() }), 'notAllowed', /does not list/);
+  });
+
   it('gives no roles in a tenant the token lists with none', async () => {
     const result = await auth({ tenants: { [home]: [] } });
     assertCaller(result);
     assert.deepEqual(result.caller.roles, []);
   });
 
-  it('reads the tenant from the header the settings name, and ignores X-Tenant-Id then', async () => {
-    const named = await auth({}, { 'X-Household': work, 'X-Tenant-Id': 'junk' }, 'X-Household');
-    assertCaller(named);
-    assert.equal(named.caller.tenantId, work);
+  it('reads the tenant only from Tenant-Id: X-Tenant-Id and other headers pick nothing', async () => {
+    const result = await auth({ defaultTenant: home }, { 'X-Tenant-Id': work, 'X-Household': work });
+    assertCaller(result);
+    assert.equal(result.caller.tenantId, home);
+    assertCaller(await auth({ defaultTenant: home }, { 'X-Tenant-Id': 'junk' }));
+  });
+
+  it('never takes the tenant from a cookie', async () => {
+    const result = await auth({ defaultTenant: home }, { cookie: `Tenant-Id=${work}; tenant=${work}` });
+    assertCaller(result);
+    assert.equal(result.caller.tenantId, home);
   });
 });
 
@@ -608,10 +664,49 @@ describe('authenticateInTenant', () => {
     assertRefused(await check.authenticateInTenant(bearer(expired), home), 'unauthenticated');
   });
 
-  it('ignores the tenant header', async () => {
-    const result = await newCheck().authenticateInTenant(bearer(await a.issueToken(request()), { 'X-Tenant-Id': 'junk' }), work);
+  it('accepts a Tenant-Id header that names the same tenant, in any case', async () => {
+    const result = await newCheck().authenticateInTenant(bearer(await a.issueToken(request()), { 'Tenant-Id': work.toUpperCase() }), work);
     assertCaller(result);
     assert.equal(result.caller.tenantId, work);
+  });
+
+  it('refuses as bad input a Tenant-Id header that names another tenant, even one the token lists', async () => {
+    const token = await a.issueToken(request());
+    assertRefused(await newCheck().authenticateInTenant(bearer(token, { 'Tenant-Id': home }), work), 'badInput', /different tenant/);
+    assertRefused(await newCheck().authenticateInTenant(bearer(token, { 'Tenant-Id': wireId() }), work), 'badInput', /different tenant/);
+  });
+
+  it('refuses a malformed Tenant-Id header as bad input', async () => {
+    const token = await a.issueToken(request());
+    assertRefused(await newCheck().authenticateInTenant(bearer(token, { 'Tenant-Id': 'junk' }), work), 'badInput');
+  });
+
+  it('ignores X-Tenant-Id', async () => {
+    const result = await newCheck().authenticateInTenant(bearer(await a.issueToken(request()), { 'X-Tenant-Id': home }), work);
+    assertCaller(result);
+    assert.equal(result.caller.tenantId, work);
+  });
+
+  it('moves the caller out of the default tenant into another the token lists', async () => {
+    const token = await a.issueToken(request({ defaultTenant: home }));
+    const check = newCheck();
+    const first = await check.authenticate(bearer(token));
+    assertCaller(first);
+    assert.equal(first.caller.tenantId, home);
+    const moved = await check.authenticateInTenant(bearer(token), work);
+    assertCaller(moved);
+    assert.equal(moved.caller.tenantId, work);
+  });
+
+  it('refuses a token with no user, no tenant or a stray default, whatever tenant is asked for', async () => {
+    const check = newCheck();
+    const ns = a.namespace;
+    const noUser = await a.issueToken(request({ claims: { [`${ns}user_id`]: undefined } }));
+    assertRefused(await check.authenticateInTenant(bearer(noUser), work), 'unauthenticated');
+    const noTenant = await a.issueToken(request({ tenants: {}, defaultTenant: undefined }));
+    assertRefused(await check.authenticateInTenant(bearer(noTenant), work), 'notAllowed');
+    const stray = await a.issueToken(request({ claims: { [`${ns}default_tenant`]: wireId() } }));
+    assertRefused(await check.authenticateInTenant(bearer(stray), work), 'notAllowed');
   });
 });
 
@@ -635,10 +730,11 @@ describe('settings', () => {
       { audience: AUDIENCE, trustedIssuers: [{ ...trusted(), claims: { provider: 'auth0', namespace: 'https://example.test' } }] },
       { audience: AUDIENCE, trustedIssuers: [{ ...trusted(), claims: { provider: 'auth0', namespace: 'example/' } }] },
       { audience: AUDIENCE, trustedIssuers: [trusted()], tenantHeader: 'Authorization' },
-      { audience: AUDIENCE, trustedIssuers: [trusted()], tenantHeader: 'Bad Header' },
+      { audience: AUDIENCE, trustedIssuers: [trusted()], tenantHeader: 'Tenant-Id' },
     ];
     for (const settings of bad) {
-      assert.throws(() => createTokenCheck(settings as never), TypeError, JSON.stringify(settings));
+      const withMode = settings && typeof settings === 'object' ? { mode: 'test', ...settings } : settings;
+      assert.throws(() => createTokenCheck(withMode as never), TypeError, JSON.stringify(settings));
     }
   });
 
@@ -667,9 +763,9 @@ describe('settings', () => {
       defaultTenant: undefined,
       scopes: p.scp,
     });
-    const issuer = await startLocalIssuer();
+    const issuer = await startLocalIssuer({ mode: 'test' });
     try {
-      const check = createTokenCheck({ audience: AUDIENCE, trustedIssuers: [{ issuer: issuer.issuer, keysUrl: issuer.keysUrl, claims: mapper }] });
+      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [{ issuer: issuer.issuer, keysUrl: issuer.keysUrl, claims: mapper }] });
       const base = validPayload(issuer, { uid: user, memberships: { [home]: ['MEMBER'] }, scp: ['read'] });
       const ok = await check.authenticate(bearer(await issuer.signToken(base)));
       assertCaller(ok);

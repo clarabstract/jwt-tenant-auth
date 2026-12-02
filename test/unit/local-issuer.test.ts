@@ -8,14 +8,52 @@ import { createTokenCheck } from '../../src/index.ts';
 const src = fileURLToPath(new URL('../../src/', import.meta.url));
 
 describe('the local token issuer', () => {
-  it('does not start when NODE_ENV is production', async () => {
+  it('starts only in development or test mode, named exactly', async () => {
+    for (const mode of [undefined, '', 'production', 'Development', 'TEST', 'dev', 'testing', 'test ', ' development', 'development-x', 42, null]) {
+      await assert.rejects(startLocalIssuer({ mode: mode as string }), /development and tests/, String(mode));
+    }
+    for (const mode of ['development', 'test']) {
+      const issuer = await startLocalIssuer({ mode });
+      await issuer.close();
+    }
+  });
+
+  it('ignores NODE_ENV: development or test there does not let it start without the mode', async () => {
     const saved = process.env.NODE_ENV;
-    process.env.NODE_ENV = 'production';
     try {
-      await assert.rejects(startLocalIssuer(), /development and tests/);
+      for (const value of ['development', 'test']) {
+        process.env.NODE_ENV = value;
+        await assert.rejects(startLocalIssuer(), /development and tests/);
+      }
     } finally {
       if (saved === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = saved;
+    }
+  });
+
+  it('can be listed only by a token check in development or test mode', async () => {
+    const issuer = await startLocalIssuer({ mode: 'test' });
+    try {
+      for (const mode of [undefined, 'production', 'Test', 'staging']) {
+        assert.throws(() => createTokenCheck({ mode, audience: 'x', trustedIssuers: [issuer.trustedIssuer] } as never), TypeError, String(mode));
+      }
+      for (const mode of ['development', 'test']) {
+        assert.equal(createTokenCheck({ mode, audience: 'x', trustedIssuers: [issuer.trustedIssuer] }).mode, mode);
+      }
+    } finally {
+      await issuer.close();
+    }
+  });
+
+  it('signs with a key made when it starts, different each time', async () => {
+    const first = await startLocalIssuer({ mode: 'test' });
+    const second = await startLocalIssuer({ mode: 'test' });
+    try {
+      const keyOf = async (url: string) => JSON.stringify(((await (await fetch(url)).json()) as { keys: unknown[] }).keys[0]);
+      assert.notEqual(first.currentKeyId, second.currentKeyId);
+      assert.notEqual(await keyOf(first.keysUrl), await keyOf(second.keysUrl));
+    } finally {
+      await Promise.all([first.close(), second.close()]);
     }
   });
 
@@ -31,7 +69,7 @@ describe('the local token issuer', () => {
   });
 
   it('listens on loopback only and publishes its keys and discovery document like a real issuer', async () => {
-    const issuer = await startLocalIssuer({ algorithm: 'RS256' });
+    const issuer = await startLocalIssuer({ mode: 'test', algorithm: 'RS256' });
     try {
       assert.match(issuer.issuer, /^http:\/\/127\.0\.0\.1:\d+\/$/);
       const discovery = (await (await fetch(`${issuer.issuer}.well-known/openid-configuration`)).json()) as Record<string, unknown>;
@@ -52,11 +90,11 @@ describe('the local token issuer', () => {
   it('signs with each algorithm the token check allows, and the check accepts each', async () => {
     const tenant = '1'.repeat(26);
     for (const algorithm of ['ES256', 'RS256', 'PS256', 'EdDSA'] as const) {
-      const issuer = await startLocalIssuer({ algorithm });
+      const issuer = await startLocalIssuer({ mode: 'test', algorithm });
       try {
         const token = await issuer.issueToken({ audience: 'x', userId: '0'.repeat(26), tenants: { [tenant]: ['MEMBER'] } });
         assert.equal(JSON.parse(Buffer.from(token.split('.')[0]!, 'base64url').toString()).alg, algorithm);
-        const check = createTokenCheck({ audience: 'x', trustedIssuers: [issuer.trustedIssuer] });
+        const check = createTokenCheck({ mode: 'test', audience: 'x', trustedIssuers: [issuer.trustedIssuer] });
         const result = await check.authenticate(new Headers({ authorization: `Bearer ${token}` }));
         assert.equal(result.ok, true, algorithm);
       } finally {

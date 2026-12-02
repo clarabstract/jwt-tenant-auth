@@ -1,18 +1,27 @@
 // A token issuer for development and tests only. It serves its public keys
 // over HTTP on the loopback interface, the way a real issuer publishes them,
 // so a token check pointed at it runs the same fetch, cache and refetch path
-// as in production. It refuses to start when NODE_ENV is "production", and
-// the verification entry point (`jwt-tenant-auth`) never imports it.
+// as in production. It starts only when told it runs in development or test
+// mode, it never reads the environment, and the verification entry point
+// (`jwt-tenant-auth`) never imports it.
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { randomUUID } from 'node:crypto';
 import { CompactSign, exportJWK, generateKeyPair, type CryptoKey, type JWK } from 'jose';
 import { assertNamespace, CLAIM_NAMES } from './claims.ts';
+import { runModeOf } from './mode.ts';
 import type { TrustedIssuer } from './types.ts';
 
 export type LocalIssuerAlgorithm = 'ES256' | 'RS256' | 'PS256' | 'EdDSA';
 
 export interface LocalIssuerOptions {
+  /**
+   * Required: exactly `'development'` or `'test'`. Any other value, or none,
+   * is production, and the issuer refuses to start.
+   */
+  mode?: string;
+  /** Milliseconds since the epoch, for `iat` and `exp` of issued tokens. Default `Date.now`. */
+  now?: () => number;
   /** Claim namespace for the Auth0-shaped claims. Default `https://local-issuer.test/`. */
   namespace?: string;
   /** Default ES256 (fast to generate). */
@@ -67,9 +76,11 @@ interface IssuerKey {
 }
 
 export async function startLocalIssuer(options: LocalIssuerOptions = {}): Promise<LocalIssuer> {
-  if (process.env.NODE_ENV === 'production') {
-    throw new Error('The local token issuer is for development and tests and does not start when NODE_ENV is "production"');
+  const mode = runModeOf(options.mode);
+  if (mode === 'production') {
+    throw new Error('The local token issuer is for development and tests: it starts only with mode "development" or "test", and never in production');
   }
+  const clock = options.now ?? (() => Date.now());
   const namespace = options.namespace ?? 'https://local-issuer.test/';
   assertNamespace(namespace);
   const alg = options.algorithm ?? 'ES256';
@@ -114,7 +125,7 @@ export async function startLocalIssuer(options: LocalIssuerOptions = {}): Promis
   }
 
   async function issueToken(request: LocalTokenRequest): Promise<string> {
-    const now = Math.floor(Date.now() / 1000);
+    const now = Math.floor(clock() / 1000);
     const payload: Record<string, unknown> = {
       iss: issuer,
       // A provider subject unlike the internal user ID, so nothing can mistake one for the other.

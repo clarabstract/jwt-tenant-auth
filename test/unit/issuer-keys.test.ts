@@ -100,6 +100,25 @@ describe('fetching an issuer’s keys', () => {
     await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
   });
 
+  it('throws IssuerKeysUnavailableError, not no-matching-key, for an unknown key while the issuer is down', async () => {
+    const { state, getKey } = fakeIssuer([await publicJwk('k1')]);
+    await getKey('k1');
+    state.respond = () => new Response('down', { status: 503 });
+    state.clock += KEY_FETCH_COOLDOWN_MS;
+    await assert.rejects(getKey('k2'), IssuerKeysUnavailableError);
+    assert.equal(state.fetches, 2);
+    // Inside the cooldown after that failure: still unavailable, no new fetch, known keys still served.
+    await assert.rejects(getKey('k2'), IssuerKeysUnavailableError);
+    await getKey('k1');
+    assert.equal(state.fetches, 2);
+    // Once a fetch works again, an unknown key is a plain no-matching-key.
+    state.respond = undefined;
+    state.clock += KEY_FETCH_COOLDOWN_MS;
+    await assert.rejects(getKey('k2'), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
+    await assert.rejects(getKey('k2'), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
+    assert.equal(state.fetches, 3);
+  });
+
   it('drops a key the issuer stopped publishing once it refreshes', async () => {
     const { state, getKey } = fakeIssuer([await publicJwk('k1'), await publicJwk('k2')]);
     await getKey('k1');

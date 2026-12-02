@@ -44,6 +44,9 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
   let keys: LocalKeySet | undefined;
   let fetchedAt = 0;
   let attemptedAt: number | undefined;
+  // Whether the last fetch attempt failed: the issuer is unreachable (or
+  // serving junk) until a fetch works again.
+  let lastAttemptFailed = false;
   let pending: Promise<void> | undefined;
 
   function coolingDown(): boolean {
@@ -72,13 +75,16 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
     try {
       json = await fetchKeySet(href, fetchImpl);
     } catch (cause) {
+      lastAttemptFailed = true;
       throw new IssuerKeysUnavailableError(`Could not fetch the signing keys from ${href}`, { cause });
     }
     try {
       keys = createLocalJWKSet(json as Parameters<typeof createLocalJWKSet>[0]);
     } catch (cause) {
+      lastAttemptFailed = true;
       throw new IssuerKeysUnavailableError(`The signing keys at ${href} are not a valid JWK Set`, { cause });
     }
+    lastAttemptFailed = false;
     fetchedAt = now();
   }
 
@@ -107,10 +113,18 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
       return await known(header, token);
     } catch (error) {
       if (!(error instanceof errors.JWKSNoMatchingKey)) throw error;
-      // A key the set doesn't have: the issuer may have rotated keys.
-      if (!(await refetch())) throw error;
+      // A key the set doesn't have: the issuer may have rotated keys. While
+      // the issuer can't be reached, the key can't be fetched, which is an
+      // internal error, not a bad token.
+      // A failed refetch throws IssuerKeysUnavailableError itself; inside the
+      // cooldown, the last attempt says whether the issuer was reachable.
+      if (!(await refetch())) throw lastAttemptFailed ? unavailable(error) : error;
       return await keys(header, token);
     }
+  }
+
+  function unavailable(cause: unknown): IssuerKeysUnavailableError {
+    return new IssuerKeysUnavailableError(`The key a token names is not among the last keys fetched from ${href}, and that issuer can't be reached`, { cause });
   }
 
   return { getKey };
