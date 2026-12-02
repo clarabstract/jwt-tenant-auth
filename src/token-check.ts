@@ -181,7 +181,11 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     const roles = identity.tenants.get(tenantId);
     if (!roles) return refuse('notAllowed', MESSAGES.tenantNotListed);
     const caller: Caller = Object.freeze({ userId: identity.userId, tenantId, roles, scopes: identity.scopes });
-    return { ok: true, caller };
+    return { ok: true, caller, tenants: tenantsOf(identity) };
+  }
+
+  function tenantsOf(identity: TokenIdentity): readonly string[] {
+    return Object.freeze([...identity.tenants.keys()]);
   }
 
   /** The tenant the Tenant-Id header names: undefined if absent, null if malformed. */
@@ -200,7 +204,7 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     if (named !== undefined) return callerIn(identity, named);
     if (identity.defaultTenant !== undefined) return callerIn(identity, identity.defaultTenant);
     if (identity.tenants.size === 1) return callerIn(identity, identity.tenants.keys().next().value!);
-    return refuse('badInput', MESSAGES.chooseTenant);
+    return { ...refuse('badInput', MESSAGES.chooseTenant), tenants: tenantsOf(identity) };
   }
 
   async function authenticateInTenant(headers: RequestHeaders, tenantId: string): Promise<AuthenticateResult> {

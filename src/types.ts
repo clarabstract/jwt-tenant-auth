@@ -9,8 +9,23 @@ export interface Caller {
 }
 
 export type AuthenticateResult =
-  | { ok: true; caller: Caller }
-  | { ok: false; outcome: 'unauthenticated' | 'badInput' | 'notAllowed'; message: string };
+  | {
+      ok: true;
+      caller: Caller;
+      /** Every tenant the token lists, wire form, in the token's order (for an MCP tool's tenant argument). */
+      tenants: readonly string[];
+    }
+  | {
+      ok: false;
+      outcome: 'unauthenticated' | 'badInput' | 'notAllowed';
+      message: string;
+      /**
+       * Present only on the one refusal a named tenant would cure: a valid
+       * token that lists several tenants and marks no default, on a request
+       * that named none. Every tenant the token lists, as above.
+       */
+      tenants?: readonly string[];
+    };
 
 /** The one thing read from a request. A WHATWG `Headers` fits. */
 export interface RequestHeaders {

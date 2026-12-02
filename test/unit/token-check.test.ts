@@ -641,6 +641,25 @@ describe('the tenant the request runs in', () => {
     assertRefused(await auth({ defaultTenant: undefined }), 'badInput', /several tenants/);
   });
 
+  it('lists the tenants on that refusal only, and on every caller', async () => {
+    const choose = await auth({ defaultTenant: undefined });
+    assert.equal(choose.ok, false);
+    assert.deepEqual(choose.ok === false && choose.tenants, [home, work]);
+    for (const refused of [
+      await auth({ defaultTenant: home }, { 'Tenant-Id': wireId() }),
+      await auth({}, { 'Tenant-Id': 'junk' }),
+      await auth({ tenants: {}, defaultTenant: undefined }),
+    ]) {
+      assert.equal(refused.ok === false && refused.tenants, undefined);
+    }
+    const caller = await auth({ defaultTenant: work });
+    assertCaller(caller);
+    assert.deepEqual(caller.tenants, [home, work]);
+    const moved = await newCheck().authenticateInTenant(bearer(await a.issueToken(request())), work);
+    assertCaller(moved);
+    assert.deepEqual(moved.tenants, [home, work]);
+  });
+
   it('refuses a token that lists no tenant as not allowed', async () => {
     assertRefused(await auth({ tenants: {}, defaultTenant: undefined }), 'notAllowed');
   });

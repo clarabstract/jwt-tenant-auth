@@ -40,6 +40,13 @@ if (result.ok) result.caller; // { userId, tenantId, roles, scopes }
 else result.outcome; // 'unauthenticated' | 'badInput' | 'notAllowed', with a message safe to send
 ```
 
+A caller also comes with `result.tenants`: every tenant the token lists, in
+wire form and the token's order, so an MCP surface can offer a tenant
+argument. The refusal for a token that lists several tenants, marks no
+default and meets a request that names none carries the same `tenants`
+list; no other refusal does, so a surface can tell that one (which a tenant
+argument cures) apart.
+
 `authenticateInTenant(headers, tenantId)` runs the same token check, then
 gives the caller in `tenantId` if the token lists it: this is how an MCP
 tool call's tenant argument moves the caller into another of its tenants.
