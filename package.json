@@ -3,6 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "description": "Turns a request's bearer token into the caller it speaks for: verifies the JWT against a list of trusted issuers and picks the one tenant the request runs in",
+  "license": "MIT",
   "type": "module",
   "engines": {
     "node": ">=22.15"
