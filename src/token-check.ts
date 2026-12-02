@@ -40,9 +40,9 @@ const MESSAGES = {
   noUser: 'The bearer token names no user.',
   badTenant: 'The tenant ID is malformed.',
   tenantConflict: 'The Tenant-Id header names a different tenant from the one the call asks for.',
-  tenantNotListed: 'The token does not list the caller in that tenant.',
-  noTenants: 'The token lists no tenant for the caller.',
-  strayDefault: 'The token marks a default tenant it does not list.',
+  tenantNotListed: 'Not allowed: the token does not list the caller in that tenant.',
+  noTenants: 'Not allowed: the token lists no tenant for the caller.',
+  strayDefault: 'Not allowed: the token marks a default tenant it does not list.',
   chooseTenant: 'The token lists several tenants and marks none as the default; name one in the Tenant-Id header.',
 } as const;
 

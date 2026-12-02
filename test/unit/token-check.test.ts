@@ -591,7 +591,7 @@ describe('the tenant the request runs in', () => {
   });
 
   it('refuses a named tenant the token does not list as not allowed', async () => {
-    assertRefused(await auth({}, { 'Tenant-Id': wireId() }), 'notAllowed');
+    assertRefused(await auth({}, { 'Tenant-Id': wireId() }), 'notAllowed', /^Not allowed: /);
   });
 
   it('refuses a malformed tenant header as bad input', async () => {
