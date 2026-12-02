@@ -1,7 +1,7 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHmac, createPublicKey } from 'node:crypto';
-import { createTokenCheck, IssuerKeysUnavailableError, type AuthenticateResult, type TokenCheck } from '../../src/index.ts';
+import { ClaimsMapperError, createTokenCheck, IssuerKeysUnavailableError, type AuthenticateResult, type TokenCheck } from '../../src/index.ts';
 import { startLocalIssuer, type LocalIssuer, type LocalTokenRequest } from '../../src/local-issuer.ts';
 import { base64url, bearer, headers, rawToken, wireId } from '../support/helpers.ts';
 
@@ -357,9 +357,9 @@ describe('key rotation and the refetch limit', () => {
       // A second rotation within 30 s of that refetch: refused, and no fetch, however many tries.
       t.mock.timers.tick(10_000);
       await issuer.rotateKey();
-      for (let i = 0; i < 5; i++) assertRefused(await check.authenticate(bearer(await issue())), 'unauthenticated');
+      for (let i = 0; i < 5; i++) await assert.rejects(check.authenticate(bearer(await issue())), IssuerKeysUnavailableError);
       t.mock.timers.tick(19_000);
-      assertRefused(await check.authenticate(bearer(await issue())), 'unauthenticated');
+      await assert.rejects(check.authenticate(bearer(await issue())), IssuerKeysUnavailableError);
       assert.equal(issuer.keyFetches, 2);
 
       // 30 s after the last fetch, the next unknown key ID may refetch again.
@@ -458,8 +458,37 @@ describe('claims about the caller', () => {
   });
 
   it('refuses a tenants claim of the wrong JSON type', async () => {
-    for (const tenants of [null, [], [home], home, 1, true, { [home]: 'ADMIN' }, { [home]: null }, { [home]: {} }]) {
+    for (const tenants of [[home], home, 1, true, false, 0, '']) {
       assertRefused(await withClaims({ [`${ns}tenants`]: tenants, [`${ns}default_tenant`]: undefined }), 'unauthenticated');
+    }
+  });
+
+  it('gives a tenant no roles when its roles are not a list, and the token stays valid', async () => {
+    for (const roles of ['chat', 'ADMIN', 1, true, null, { ADMIN: true }, {}]) {
+      const result = await withClaims({ [`${ns}tenants`]: { [home]: roles }, [`${ns}default_tenant`]: undefined });
+      assertCaller(result);
+      assert.deepEqual(result.caller.roles, []);
+    }
+    // Other tenants keep their roles.
+    const result = await withClaims({ [`${ns}tenants`]: { [home]: 'chat', [work]: ['MEMBER'] }, [`${ns}default_tenant`]: undefined }, { 'Tenant-Id': work });
+    assertCaller(result);
+    assert.deepEqual(result.caller.roles, ['MEMBER']);
+  });
+
+  it('checks no tenant and a stray default before the shape of other claims', async () => {
+    for (const tenants of [undefined, null, {}, []]) {
+      for (const scope of [42, ['a'], null]) {
+        assertRefused(await withClaims({ [`${ns}tenants`]: tenants, [`${ns}default_tenant`]: undefined, scope }), 'notAllowed', /no tenant/);
+      }
+    }
+    assertRefused(await withClaims({ [`${ns}default_tenant`]: wireId(), scope: 42 }), 'notAllowed', /default tenant/);
+    // With the tenants fine and the default listed, a malformed scope still refuses the token.
+    assertRefused(await withClaims({ scope: 42 }), 'unauthenticated');
+  });
+
+  it('refuses an empty tenants claim of any JSON type as not allowed', async () => {
+    for (const tenants of [undefined, null, {}, []]) {
+      assertRefused(await withClaims({ [`${ns}tenants`]: tenants, [`${ns}default_tenant`]: undefined }), 'notAllowed', /no tenant/);
     }
   });
 
@@ -772,6 +801,30 @@ describe('settings', () => {
       assert.deepEqual(ok.caller, { userId: user, tenantId: home, roles: ['MEMBER'], scopes: ['read'] });
       const bad = await check.authenticate(bearer(await issuer.signToken({ ...base, uid: 'sub|123' })));
       assertRefused(bad, 'unauthenticated');
+    } finally {
+      await issuer.close();
+    }
+  });
+
+  it('wraps a throwing claims mapper in a fixed-message error that holds nothing from the token', async () => {
+    const secret = 'SECRET-PAYLOAD-VALUE';
+    const mapper = (p: Readonly<Record<string, unknown>>): never => {
+      throw new Error(`cannot map ${JSON.stringify(p)}`, { cause: p });
+    };
+    const issuer = await startLocalIssuer({ mode: 'test' });
+    try {
+      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [{ issuer: issuer.issuer, keysUrl: issuer.keysUrl, claims: mapper }] });
+      const token = await issuer.signToken(validPayload(issuer, { leak: secret }));
+      const error = await check.authenticate(bearer(token)).then(
+        () => undefined,
+        (e: unknown) => e,
+      );
+      assert.ok(error instanceof ClaimsMapperError);
+      assert.equal(error.message, 'The claims mapper for a trusted issuer threw an error.');
+      assert.equal(error.cause, undefined);
+      assert.ok(!String(error.stack).includes(secret));
+      assert.ok(!String(error.stack).includes(token));
+      assert.ok(!(error instanceof IssuerKeysUnavailableError));
     } finally {
       await issuer.close();
     }

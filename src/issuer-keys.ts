@@ -93,9 +93,12 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
   }
 
   async function getKey(header: JWSHeaderParameters, token: FlattenedJWSInput): Promise<VerifyKey> {
+    // Whether this very call fetched the keys it looks in: a key missing
+    // from keys fetched just now isn't "new", it is unknown.
+    let fetchedByThisCall = false;
     if (!keys || age() >= KEYS_REFRESH_AFTER_MS || age() < 0) {
       try {
-        await refetch();
+        fetchedByThisCall = await refetch();
       } catch (error) {
         // A failed refresh keeps the last keys for a while, so a short
         // outage at the issuer doesn't refuse every caller.
@@ -113,18 +116,24 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
       return await known(header, token);
     } catch (error) {
       if (!(error instanceof errors.JWKSNoMatchingKey)) throw error;
-      // A key the set doesn't have: the issuer may have rotated keys. While
-      // the issuer can't be reached, the key can't be fetched, which is an
-      // internal error, not a bad token.
+      if (fetchedByThisCall) throw error;
+      // A key the set doesn't have: the issuer may have rotated keys. Where
+      // the key can't be fetched, that is an internal error, not a bad token:
+      // while the issuer can't be reached, and while the cooldown forbids
+      // fetching again, since the key may be new.
       // A failed refetch throws IssuerKeysUnavailableError itself; inside the
-      // cooldown, the last attempt says whether the issuer was reachable.
-      if (!(await refetch())) throw lastAttemptFailed ? unavailable(error) : error;
+      // cooldown, the last attempt says why the key couldn't be looked for.
+      if (!(await refetch())) throw lastAttemptFailed ? unavailable(error) : tooSoon(error);
       return await keys(header, token);
     }
   }
 
   function unavailable(cause: unknown): IssuerKeysUnavailableError {
     return new IssuerKeysUnavailableError(`The key a token names is not among the last keys fetched from ${href}, and that issuer can't be reached`, { cause });
+  }
+
+  function tooSoon(cause: unknown): IssuerKeysUnavailableError {
+    return new IssuerKeysUnavailableError(`The key a token names is not among the keys fetched from ${href} less than ${KEY_FETCH_COOLDOWN_MS / 1000} s ago, and it is too soon to fetch them again; the key may be new`, { cause });
   }
 
   return { getKey };

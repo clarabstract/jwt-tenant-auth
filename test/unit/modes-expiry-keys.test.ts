@@ -3,6 +3,7 @@
 // and when keys are fetched, kept and dropped.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { CompactSign, exportJWK, generateKeyPair } from 'jose';
 import {
   createTokenCheck,
   IssuerKeysUnavailableError,
@@ -189,19 +190,79 @@ describe('fetching the keys', () => {
     assert.equal(server.keyFetches(), 1);
 
     server.tick(KEY_FETCH_COOLDOWN_MS);
-    for (let i = 0; i < 20; i++) {
-      assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home), `unknown-${i}`))), 'unauthenticated');
+    // The first one may fetch, doesn't find its key, and is refused; the rest are inside the limit.
+    assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home), 'unknown-0'))), 'unauthenticated');
+    for (let i = 1; i < 20; i++) {
+      await assert.rejects(check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home), `unknown-${i}`))), IssuerKeysUnavailableError);
     }
     assert.equal(server.keyFetches(), 2);
 
+    // A key published inside the limit: an internal error until the limit ends, then it verifies.
     server.tick(KEY_FETCH_COOLDOWN_MS - 1);
-    await server.addKey();
-    assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home)))), 'unauthenticated');
+    const fresh = await server.addKey();
+    const signedWithFresh = await server.sign(server.payload(AUDIENCE, user, home), fresh);
+    await assert.rejects(check.authenticate(bearer(signedWithFresh)), IssuerKeysUnavailableError);
     assert.equal(server.keyFetches(), 2);
-
     server.tick(1);
-    assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home)))));
+    assertCaller(await check.authenticate(bearer(signedWithFresh)));
     assert.equal(server.keyFetches(), 3);
+
+    // A token still not found after that fetch is refused as unauthenticated, and the limit starts again.
+    server.tick(KEY_FETCH_COOLDOWN_MS);
+    const never = await server.sign(server.payload(AUDIENCE, user, home), 'never');
+    assertRefused(await check.authenticate(bearer(never)), 'unauthenticated');
+    assert.equal(server.keyFetches(), 4);
+    await assert.rejects(check.authenticate(bearer(never)), IssuerKeysUnavailableError);
+    assert.equal(server.keyFetches(), 4);
+  });
+
+  it('takes a key ID unknown on the very first fetch as unauthenticated, not an internal error', async () => {
+    const server = await fakeKeyServer();
+    const check = checkFor(server);
+    assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home), 'unknown'))), 'unauthenticated');
+    assert.equal(server.keyFetches(), 1);
+  });
+
+  it('tries each key that shares a key ID, and refuses only if none verifies', async () => {
+    const server = await fakeKeyServer();
+    const real = server.state.currentKeyId;
+    const { publicKey } = await generateKeyPair('ES256', { extractable: true });
+    const decoy = { ...(await exportJWK(publicKey)), kid: real, alg: 'ES256', use: 'sig' };
+    for (const decoyFirst of [true, false]) {
+      const fetchWithDuplicate = (async (input: string | URL, init?: RequestInit) => {
+        const body = (await (await server.fetch(input, init)).json()) as { keys: unknown[] };
+        return new Response(JSON.stringify({ keys: decoyFirst ? [decoy, ...body.keys] : [...body.keys, decoy] }), { status: 200 });
+      }) as typeof fetch;
+      const check = checkFor(server, { fetch: fetchWithDuplicate });
+      assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home), real))));
+      server.tick(KEY_FETCH_COOLDOWN_MS);
+      // A token signed by neither key is refused, not an internal error.
+      assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home), 'not-published'))), 'unauthenticated');
+      const stranger = await generateKeyPair('ES256');
+      const forged = await new CompactSign(new TextEncoder().encode(JSON.stringify(server.payload(AUDIENCE, user, home))))
+        .setProtectedHeader({ alg: 'ES256', kid: real })
+        .sign(stranger.privateKey);
+      assertRefused(await check.authenticate(bearer(forged)), 'unauthenticated');
+    }
+  });
+
+  it('refuses a keysUrl on another origin than its issuer, in every mode', () => {
+    const claims = { provider: 'auth0' as const, namespace: 'https://claims.example.test/' };
+    const cases: Array<[string, string, string[]]> = [
+      ['https://a.test/', 'https://b.test/jwks.json', ['production', 'development', 'test']],
+      ['https://a.test/', 'https://a.test:8443/jwks.json', ['production']],
+      ['https://a.test/', 'https://keys.a.test/jwks.json', ['production']],
+      ['http://127.0.0.1:4000/', 'http://127.0.0.1:4001/jwks.json', ['development', 'test']],
+      ['http://127.0.0.1:4000/', 'http://127.0.0.2:4000/jwks.json', ['development', 'test']],
+      ['http://127.0.0.1:4000/', 'https://127.0.0.1:4000/jwks.json', ['development', 'test']],
+    ];
+    for (const [issuer, keysUrl, modes] of cases) {
+      for (const mode of modes) {
+        assert.throws(() => createTokenCheck({ mode, audience: AUDIENCE, trustedIssuers: [{ issuer, keysUrl, claims }] }), /own origin/, `${mode} ${issuer} ${keysUrl}`);
+      }
+    }
+    // The same origin, on any path, is fine; so is an explicit default port.
+    createTokenCheck({ audience: AUDIENCE, trustedIssuers: [{ issuer: 'https://a.test/', keysUrl: 'https://a.test:443/some/where/jwks.json', claims }] });
   });
 
   it('fetches afresh after 10 minutes, so a withdrawn key stops working', async () => {

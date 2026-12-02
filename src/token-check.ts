@@ -1,4 +1,4 @@
-import { decodeJwt, decodeProtectedHeader, errors, jwtVerify } from 'jose';
+import { decodeJwt, decodeProtectedHeader, errors, jwtVerify, type JWTPayload, type JWTVerifyOptions } from 'jose';
 import { claimsMapperFor, validateClaims, type TokenIdentity } from './claims.ts';
 import { normalizeRequestedId } from './ids.ts';
 import { createIssuerKeys, IssuerKeysUnavailableError, type IssuerKeys } from './issuer-keys.ts';
@@ -45,6 +45,19 @@ const MESSAGES = {
   strayDefault: 'The token marks a default tenant it does not list.',
   chooseTenant: 'The token lists several tenants and marks none as the default; name one in the Tenant-Id header.',
 } as const;
+
+/**
+ * A custom claims mapper threw. This is a fault in the service's own code,
+ * not in the token, so it is thrown, never reported as an unauthenticated
+ * caller. The message is fixed and no cause is attached, so nothing from
+ * the token or its payload can reach a log through it.
+ */
+export class ClaimsMapperError extends Error {
+  override name = 'ClaimsMapperError';
+  constructor() {
+    super('The claims mapper for a trusted issuer threw an error.');
+  }
+}
 
 interface IssuerEntry {
   issuer: string;
@@ -115,15 +128,23 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
 
     const nowMs = now();
     let payload: Record<string, unknown>;
+    const verifyOptions: JWTVerifyOptions = {
+      algorithms: [...ALLOWED_ALGORITHMS],
+      issuer: entry.issuer,
+      audience,
+      requiredClaims: ['exp'],
+      currentDate: new Date(nowMs),
+      clockTolerance: 0,
+    };
     try {
-      ({ payload } = await jwtVerify(token, entry.keys.getKey, {
-        algorithms: [...ALLOWED_ALGORITHMS],
-        issuer: entry.issuer,
-        audience,
-        requiredClaims: ['exp'],
-        currentDate: new Date(nowMs),
-        clockTolerance: 0,
-      }));
+      try {
+        ({ payload } = await jwtVerify(token, entry.keys.getKey, verifyOptions));
+      } catch (error) {
+        if (!(error instanceof errors.JWKSMultipleMatchingKeys)) throw error;
+        // The issuer published several keys with this key ID: try each, and
+        // refuse the token only if none of them verifies it.
+        payload = await verifyWithAny(token, error, verifyOptions);
+      }
     } catch (error) {
       if (error instanceof IssuerKeysUnavailableError) throw error;
       if (error instanceof errors.JWTExpired) return refuse('unauthenticated', MESSAGES.expiredToken);
@@ -135,7 +156,13 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
       return refuse('unauthenticated', MESSAGES.invalidToken);
     }
 
-    const checked = validateClaims(entry.mapClaims(payload));
+    let mapped: ReturnType<ClaimsMapper>;
+    try {
+      mapped = entry.mapClaims(payload);
+    } catch {
+      throw new ClaimsMapperError();
+    }
+    const checked = validateClaims(mapped);
     switch (checked.kind) {
       case 'ok':
         return checked.identity;
@@ -195,6 +222,21 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
   });
 }
 
+async function verifyWithAny(token: string, candidates: errors.JWKSMultipleMatchingKeys, options: JWTVerifyOptions): Promise<JWTPayload> {
+  let failure: unknown = new errors.JWSSignatureVerificationFailed();
+  for await (const key of candidates) {
+    try {
+      return (await jwtVerify(token, key, options)).payload;
+    } catch (error) {
+      // A key that doesn't verify it is just not the one; so is a token that
+      // another key would reject for the same claims reasons.
+      if (!(error instanceof errors.JOSEError)) throw error;
+      if (!(error instanceof errors.JWSSignatureVerificationFailed)) failure = error;
+    }
+  }
+  throw failure;
+}
+
 function bearerToken(value: string | null | undefined): string | undefined {
   if (typeof value !== 'string' || value.length > MAX_TOKEN_LENGTH + 16) return undefined;
   return BEARER.exec(value)?.[1];
@@ -229,6 +271,7 @@ function assertIssuerUrl(issuer: string, mode: RunMode): void {
 }
 
 function parseKeysUrl(value: unknown, issuer: string, mode: RunMode): URL {
+  const issuerOrigin = new URL(issuer).origin;
   let url: URL;
   try {
     url = new URL(String(value));
@@ -242,6 +285,10 @@ function parseKeysUrl(value: unknown, issuer: string, mode: RunMode): URL {
         ? `Trusted issuer ${issuer} must publish its keys over https in production mode`
         : `Trusted issuer ${issuer} must publish its keys over https, or http on a loopback IP address`,
     );
+  }
+  // Keys come from the issuer's own address and no other: same scheme, host and port.
+  if (url.origin !== issuerOrigin) {
+    throw new TypeError(`Trusted issuer ${issuer} must publish its keys from its own origin (${issuerOrigin}), not ${url.origin}`);
   }
   if (url.username || url.password) throw new TypeError(`Trusted issuer ${issuer} has credentials in its keysUrl`);
   return url;

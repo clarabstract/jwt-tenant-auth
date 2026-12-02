@@ -3,6 +3,7 @@
 export {
   createTokenCheck,
   ALLOWED_ALGORITHMS,
+  ClaimsMapperError,
   DEFAULT_TENANT_HEADER,
   MAX_EXPIRY_AHEAD_S,
   TENANT_HEADER,

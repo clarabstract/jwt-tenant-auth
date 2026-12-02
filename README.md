@@ -47,9 +47,16 @@ If the request's `Tenant-Id` header is malformed or names a different
 tenant, the result is `badInput`; a header naming the same tenant is fine.
 
 Both reject (throw) only for the service's own faults, never for a bad
-token: `IssuerKeysUnavailableError` when a trusted issuer's keys can't be
-fetched (see [Key fetching](#key-fetching)). A surface should report a
-throw as an internal error, distinct from `unauthenticated`.
+token, and a surface should report a throw as an internal error, distinct
+from `unauthenticated`:
+
+- `IssuerKeysUnavailableError` when a trusted issuer's keys can't be
+  fetched, or a token names a key the cached keys don't have while it is
+  too soon to fetch again (see [Key fetching](#key-fetching)). Retrying
+  later can work.
+- `ClaimsMapperError` when a custom claims mapper throws. Its message is
+  fixed and it carries no cause, so nothing from the token or its payload
+  reaches a log through it.
 
 ## Settings
 
@@ -58,7 +65,7 @@ interface TokenCheckSettings {
   audience: string;                       // the one audience; aud must be it or a list containing it
   trustedIssuers: readonly {
     issuer: string;                       // exact iss value, compared as written; an https URL
-    keysUrl: string;                      // the issuer's JWK Set, over https
+    keysUrl: string;                      // the issuer's JWK Set, over https, on the issuer's own origin
     claims: { provider: 'auth0'; namespace: string } | ClaimsMapper;
   }[];
   mode?: string;                          // 'development' or 'test', exactly; else production
@@ -71,7 +78,8 @@ The settings are plain JSON when every issuer uses the built-in Auth0
 mapping, so a host can pass them straight through from a service's
 settings file. `createTokenCheck` throws a `TypeError` for settings that
 can't work: no issuers, an issuer listed twice, an issuer or key URL not
-allowed in the mode, a malformed namespace, the old `tenantHeader` setting,
+allowed in the mode, a key URL on another origin (scheme, host, port) than its
+issuer's, a malformed namespace, the old `tenantHeader` setting,
 and so on.
 
 ### Modes
@@ -91,7 +99,8 @@ other environment variable. `tokenCheck.mode` gives the resolved mode, and
 A `ClaimsMapper` is a function from the verified payload to
 `{ userId, tenants, defaultTenant, scopes }` for a provider without a
 built-in mapping. What it returns is validated exactly like the built-in
-mapping's output, so a mapper can't hand on a malformed caller.
+mapping's output, so a mapper can't hand on a malformed caller. A mapper
+that throws makes `authenticate` throw `ClaimsMapperError`.
 
 ## The claims a token must carry
 
@@ -131,14 +140,19 @@ audience and lifetime:
 
 1. No internal user ID (absent or not a lowercase wire-form ID):
    `unauthenticated`, whatever else the token holds.
-2. A claim of the wrong shape: `unauthenticated`. That is a tenants claim
-   that isn't a JSON object, a tenant key that isn't a lowercase wire-form
-   ID (`__proto__`, `constructor` and the like included), a role list that
-   isn't an array, more than 1000 tenants, or a `scope` that isn't a string
-   of RFC 6749 scope tokens (at most 100).
-3. A user but no tenant: `notAllowed`.
+2. A user but no tenant: `notAllowed`. A tenants claim that is empty, of
+   any JSON type (missing, `null`, `{}`, `[]`), lists no tenant.
+3. A tenants claim that isn't empty and isn't a JSON object, a tenant key
+   that isn't a lowercase wire-form ID (`__proto__`, `constructor` and the
+   like included), or more than 1000 tenants: `unauthenticated`.
 4. A default tenant the token doesn't list (malformed ones included):
    `notAllowed`.
+5. A `scope` that isn't a string of RFC 6749 scope tokens (at most 100):
+   `unauthenticated`. This comes after steps 2 and 4, so a token with no
+   tenant is `notAllowed` whatever its scope.
+
+A tenant whose roles aren't given as a list has no roles; the token stays
+valid.
 
 Role names are handed on as written, whatever they look like: not a GraphQL
 name, empty, odd characters, any number of them. None of them ever makes
@@ -162,7 +176,9 @@ exactly as granted, with no case folding. The tenants map is held in a
   `jku`, `x5u`) are ignored.
 - The token's `iss` is looked up in the trusted list, exactly as written,
   *before* any key is fetched, and only that issuer's keys are tried. Keys
-  are only ever fetched from the `keysUrl` of a listed issuer.
+  are only ever fetched from the `keysUrl` of a listed issuer, and that
+  URL must have the issuer's own origin (scheme, host and port), in every
+  mode.
 - `aud` must be the service's audience or a list containing it.
 - `exp` is required, must be in the future, and must be at most a day
   (`MAX_EXPIRY_AHEAD_S`, 86 400 s) ahead. `nbf`, if present, must not be in
@@ -182,7 +198,13 @@ unknown key ID would try again. Here:
   unknown key ID) and whether it worked. Requests that arrive together
   share one fetch.
 - A key ID the cached set doesn't have triggers a refetch, within that
-  limit; after it the token is refused as `unauthenticated`.
+  limit. A token naming an unknown key before the limit allows another
+  fetch throws `IssuerKeysUnavailableError` (the key may be new), also
+  after a fetch that worked. Once the limit ends, the next such token
+  fetches: found, it verifies normally; still not found, it is refused as
+  `unauthenticated` and the limit starts again. A token whose unknown key
+  is not in the keys fetched for that very request is refused as
+  `unauthenticated`, since the key isn't new.
 - Keys are fetched afresh on first use after 10 minutes
   (`KEYS_REFRESH_AFTER_MS`), so a key the issuer withdraws stops working.
 - While an issuer can't be reached (any failed fetch: network error,
@@ -191,6 +213,8 @@ unknown key ID would try again. Here:
   throws `IssuerKeysUnavailableError`. A token whose key isn't among the
   last keys fetched also throws `IssuerKeysUnavailableError` while the last
   fetch failed, rather than being refused as `unauthenticated`.
+- If a key set publishes several keys with the same key ID, each is tried
+  and the token is refused only if none verifies it.
 - Fetches don't follow redirects, time out after 5 s, and read at most
   256 KiB.
 

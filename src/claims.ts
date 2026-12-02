@@ -77,8 +77,9 @@ export interface TokenIdentity {
 
 /**
  * What validating a mapper's output found, in the order it is checked:
- * no internal user ID (whatever else the token holds), then claims of the
- * wrong shape, then no tenant, then a default the token doesn't list.
+ * no internal user ID (whatever else the token holds), then no tenant, then
+ * a tenants claim of the wrong shape, then a default the token doesn't
+ * list, then the other claims of the wrong shape.
  */
 export type ClaimsCheck =
   | { kind: 'ok'; identity: TokenIdentity }
@@ -91,6 +92,13 @@ export type ClaimsCheck =
   /** A default tenant the token doesn't list: not allowed. */
   | { kind: 'strayDefault' };
 
+/** A tenants claim that lists nothing, whatever its JSON type: missing, null, {} or []. */
+function listsNoTenant(tenants: unknown): boolean {
+  if (tenants === undefined || tenants === null) return true;
+  if (Array.isArray(tenants)) return tenants.length === 0;
+  return isPlainJsonObject(tenants) && Object.keys(tenants).length === 0;
+}
+
 /** Validates what a mapper pulled out. */
 export function validateClaims(mapped: MappedClaims): ClaimsCheck {
   if (!mapped || typeof mapped !== 'object') return { kind: 'noUser' };
@@ -98,19 +106,23 @@ export function validateClaims(mapped: MappedClaims): ClaimsCheck {
 
   // Checked first: without a user nothing else in the token matters.
   if (!isWireId(userId)) return { kind: 'noUser' };
+  // Then no tenant, before any claim is checked for its shape.
+  if (listsNoTenant(tenants)) return { kind: 'noTenant' };
 
   const tenantMap = new Map<string, readonly string[]>();
-  // No tenants claim at all means the token lists no tenant.
-  if (tenants !== undefined) {
-    if (!isPlainJsonObject(tenants)) return { kind: 'malformed' };
-    const entries = Object.entries(tenants);
-    if (entries.length > MAX_TENANTS) return { kind: 'malformed' };
-    for (const [tenantId, roles] of entries) {
-      if (!isWireId(tenantId)) return { kind: 'malformed' };
-      if (!Array.isArray(roles)) return { kind: 'malformed' };
-      const names = roles.filter((r): r is string => typeof r === 'string');
-      tenantMap.set(tenantId, Object.freeze([...new Set(names)]));
-    }
+  if (!isPlainJsonObject(tenants)) return { kind: 'malformed' };
+  const entries = Object.entries(tenants);
+  if (entries.length > MAX_TENANTS) return { kind: 'malformed' };
+  for (const [tenantId, roles] of entries) {
+    if (!isWireId(tenantId)) return { kind: 'malformed' };
+    // Roles not given as a list count as none for that tenant.
+    const names = Array.isArray(roles) ? roles.filter((r): r is string => typeof r === 'string') : [];
+    tenantMap.set(tenantId, Object.freeze([...new Set(names)]));
+  }
+
+  // Any default that isn't a tenant the token lists, malformed ones included.
+  if (defaultTenant !== undefined && !(typeof defaultTenant === 'string' && tenantMap.has(defaultTenant))) {
+    return { kind: 'strayDefault' };
   }
 
   let scopeList: string[] = [];
@@ -118,12 +130,6 @@ export function validateClaims(mapped: MappedClaims): ClaimsCheck {
     if (!Array.isArray(scopes) || scopes.length > MAX_SCOPES) return { kind: 'malformed' };
     if (!scopes.every((s) => typeof s === 'string' && SCOPE_NAME.test(s))) return { kind: 'malformed' };
     scopeList = [...new Set(scopes as string[])];
-  }
-
-  if (tenantMap.size === 0) return { kind: 'noTenant' };
-  // Any default that isn't a tenant the token lists, malformed ones included.
-  if (defaultTenant !== undefined && !(typeof defaultTenant === 'string' && tenantMap.has(defaultTenant))) {
-    return { kind: 'strayDefault' };
   }
 
   return {

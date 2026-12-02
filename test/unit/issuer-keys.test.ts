@@ -59,8 +59,9 @@ describe('fetching an issuer’s keys', () => {
 
     state.keys = [...state.keys, await publicJwk('k3')];
     state.clock += KEY_FETCH_COOLDOWN_MS - 1;
-    await assert.rejects(getKey('k3'), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
-    await assert.rejects(getKey('nope'), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
+    // Too soon to fetch again: the key may be new, so this is an internal error, not a refusal of the token.
+    await assert.rejects(getKey('k3'), IssuerKeysUnavailableError);
+    await assert.rejects(getKey('nope'), IssuerKeysUnavailableError);
     assert.equal(state.fetches, 2);
 
     state.clock += 1;
@@ -115,8 +116,21 @@ describe('fetching an issuer’s keys', () => {
     state.respond = undefined;
     state.clock += KEY_FETCH_COOLDOWN_MS;
     await assert.rejects(getKey('k2'), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
-    await assert.rejects(getKey('k2'), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
     assert.equal(state.fetches, 3);
+    // That fetch worked and still lacked the key, and restarted the cooldown: now it is too soon again.
+    await assert.rejects(getKey('k2'), IssuerKeysUnavailableError);
+    assert.equal(state.fetches, 3);
+    state.clock += KEY_FETCH_COOLDOWN_MS - 1;
+    await assert.rejects(getKey('k2'), IssuerKeysUnavailableError);
+    assert.equal(state.fetches, 3);
+    state.clock += 1;
+    await assert.rejects(getKey('k2'), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
+    assert.equal(state.fetches, 4);
+  });
+
+  it('tries each key that shares a key ID by handing the verifier all of them', async () => {
+    const { getKey } = fakeIssuer([await publicJwk('dup'), await publicJwk('dup')]);
+    await assert.rejects(getKey('dup'), { code: 'ERR_JWKS_MULTIPLE_MATCHING_KEYS' });
   });
 
   it('drops a key the issuer stopped publishing once it refreshes', async () => {
