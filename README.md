@@ -65,8 +65,24 @@ from `unauthenticated`:
   fixed and it carries no cause, so nothing from the token or its payload
   reaches a log through it.
 
-`logAuthenticateFailure(logger, error, context?)` logs such a throw the way
-every surface and the host do: at error with the cause, except
+`callerOrRefusal(check, logger, context?)` is how every surface and the host
+take a token check's result: it runs `check` (a call to `authenticate` or
+`authenticateInTenant`) and resolves to the result itself when it is a
+caller with its tenants or a refusal with a message, and to
+`{ ok: false, outcome: 'internal' }` when the check threw or gave anything
+else. Both of those are logged first, with `context` in the line; the
+surface then only answers the outcome in its own form, the internal one as
+an internal error.
+
+```ts
+const result = await callerOrRefusal(() => authenticate(headers), logger, { method, path });
+if (result.ok) /* run as result.caller */;
+else if (result.outcome === 'internal') /* a masked internal error */;
+else /* refuse with result.outcome and result.message */;
+```
+
+`logAuthenticateFailure(logger, error, context?)`, which it uses, logs a
+throw: at error with the cause, except
 `IssuerKeysUnavailableError` (told by its name), which anyone can cause with
 a forged token naming a trusted issuer. That one is logged at warn, with its
 message and no stack, at most once every `ISSUER_KEYS_LOG_INTERVAL_MS`
