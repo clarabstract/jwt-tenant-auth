@@ -65,6 +65,17 @@ from `unauthenticated`:
   fixed and it carries no cause, so nothing from the token or its payload
   reaches a log through it.
 
+`logAuthenticateFailure(logger, error, context?)` logs such a throw the way
+every surface and the host do: at error with the cause, except
+`IssuerKeysUnavailableError` (told by its name), which anyone can cause with
+a forged token naming a trusted issuer. That one is logged at warn, with its
+message and no stack, at most once every `ISSUER_KEYS_LOG_INTERVAL_MS`
+(30 s) across the process; the next line counts the ones left out. `logger`
+is anything with `error(message, details?)` and `warn(message, details?)`.
+
+The `Authenticate` type is `TokenCheck['authenticate']`, the function each
+surface takes.
+
 ## Settings
 
 ```ts

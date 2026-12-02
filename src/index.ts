@@ -16,7 +16,9 @@ export {
   KEYS_REFRESH_AFTER_MS,
 } from './issuer-keys.ts';
 export { runModeOf } from './mode.ts';
+export { logAuthenticateFailure, ISSUER_KEYS_LOG_INTERVAL_MS, type FailureLogger } from './failure-log.ts';
 export type {
+  Authenticate,
   AuthenticateResult,
   Caller,
   ClaimsMapper,

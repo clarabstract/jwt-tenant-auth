@@ -47,6 +47,9 @@ export interface TokenCheck {
   readonly mode: RunMode;
 }
 
+/** The token check's `authenticate`, as the surfaces and the host take it. */
+export type Authenticate = TokenCheck['authenticate'];
+
 /**
  * `development` or `test` only when the `mode` setting is exactly that
  * string; anything else, including no setting, is `production`.
