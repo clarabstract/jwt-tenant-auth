@@ -314,12 +314,3 @@ All tests are unit tests with no database. Most run real signed tokens
 through the real key fetch against local issuers. The mode, lifetime,
 audience and key-timing tests use an https issuer that exists only as a
 fake `fetch`, with a clock the test moves, so nothing waits.
-
-## Design notes
-
-In the ideas vault (`C:\agents\ideas`): `framework/how-it-works/auth.md`,
-sections "One function, each adapter's own hook" and "Tenant memberships in
-the token".
-
-The plan is `C:\agents\solutions\framework-runtime\spec\solution-spec.yaml`,
-component `jwt-tenant-auth`.
