@@ -215,8 +215,10 @@ exactly as granted, with no case folding. The tenants map is held in a
   mode.
 - `aud` must be the service's audience or a list containing it.
 - `exp` is required, must be in the future, and must be at most a day
-  (`MAX_EXPIRY_AHEAD_S`, 86 400 s) ahead. `nbf`, if present, must not be in
-  the future. No clock tolerance.
+  (`MAX_EXPIRY_AHEAD_S`, 86 400 s) ahead, plus `EXPIRY_CLOCK_TOLERANCE_S`
+  (300 s) so that an issuer's 24-hour tokens are not refused when this
+  service's clock runs a little behind the issuer's. `nbf`, if present, must
+  not be in the future. There is no other clock tolerance.
 - Verification uses [jose](https://github.com/panva/jose) 6.2.19 or a later 6.x (a caret range, so fixes arrive with `npm update`)
   (`jwtVerify`, `createLocalJWKSet`).
 

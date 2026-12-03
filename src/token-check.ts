@@ -26,8 +26,17 @@ export const TENANT_HEADER = 'Tenant-Id';
 /** @deprecated The tenant header is no longer configurable; use `TENANT_HEADER`. Same value. */
 export const DEFAULT_TENANT_HEADER = TENANT_HEADER;
 
-/** A token whose `exp` is further ahead than this is not valid. */
+/** A token whose `exp` is further ahead than this (plus `EXPIRY_CLOCK_TOLERANCE_S`) is not valid. */
 export const MAX_EXPIRY_AHEAD_S = 24 * 60 * 60;
+
+/**
+ * Slack added to `MAX_EXPIRY_AHEAD_S` only. An issuer that sets a token's
+ * lifetime to exactly the maximum (Auth0's default is 24 hours) puts `exp` a
+ * little further ahead than the maximum on any service whose clock runs
+ * behind the issuer's, and a fresh token would be refused. Five minutes
+ * covers ordinary clock drift and widens the cap by well under 1%.
+ */
+export const EXPIRY_CLOCK_TOLERANCE_S = 5 * 60;
 
 // Well above any real access token, well below Node's header limit.
 const MAX_TOKEN_LENGTH = 8192;
@@ -152,7 +161,7 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
       throw error;
     }
     // jose has checked that exp is a number in the future.
-    if ((payload.exp as number) > Math.floor(nowMs / 1000) + MAX_EXPIRY_AHEAD_S) {
+    if ((payload.exp as number) > Math.floor(nowMs / 1000) + MAX_EXPIRY_AHEAD_S + EXPIRY_CLOCK_TOLERANCE_S) {
       return refuse('unauthenticated', MESSAGES.invalidToken);
     }
 

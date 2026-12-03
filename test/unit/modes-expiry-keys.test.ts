@@ -10,6 +10,7 @@ import {
   KEY_FETCH_COOLDOWN_MS,
   KEYS_DROPPED_AFTER_MS,
   KEYS_REFRESH_AFTER_MS,
+  EXPIRY_CLOCK_TOLERANCE_S,
   MAX_EXPIRY_AHEAD_S,
   runModeOf,
   type AuthenticateResult,
@@ -123,11 +124,14 @@ describe('the token lifetime', () => {
     assertRefused(await checkFor(server).authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp: undefined })))), 'unauthenticated');
   });
 
-  it('accepts an expiry exactly a day ahead and refuses one a second further', async () => {
+  it('accepts an expiry a day ahead plus the clock tolerance and refuses one a second further', async () => {
     const server = await fakeKeyServer();
     const check = checkFor(server);
-    const exp = server.nowS() + MAX_EXPIRY_AHEAD_S;
+    const exp = server.nowS() + MAX_EXPIRY_AHEAD_S + EXPIRY_CLOCK_TOLERANCE_S;
     assert.equal(MAX_EXPIRY_AHEAD_S, 86_400);
+    assert.equal(EXPIRY_CLOCK_TOLERANCE_S, 300);
+    // an issuer's exact 24-hour token, seen by a service whose clock is behind by up to the tolerance
+    assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp: server.nowS() + MAX_EXPIRY_AHEAD_S })))));
     assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp })))));
     assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp: exp + 1 })))), 'unauthenticated');
     assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp: exp + 365 * 86_400 })))), 'unauthenticated');

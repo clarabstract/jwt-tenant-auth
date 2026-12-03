@@ -5,6 +5,7 @@ export {
   ALLOWED_ALGORITHMS,
   ClaimsMapperError,
   DEFAULT_TENANT_HEADER,
+  EXPIRY_CLOCK_TOLERANCE_S,
   MAX_EXPIRY_AHEAD_S,
   TENANT_HEADER,
 } from './token-check.ts';
