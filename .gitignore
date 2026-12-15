@@ -2,3 +2,9 @@ node_modules/
 dist/
 .data/
 .tmp/
+
+# Review working files. The review records are committed.
+review/*
+!review/attention.json
+!review/provenance.yaml
+findings/

@@ -1,0 +1,87 @@
+# Where each export of the contract came from. Keys are export names.
+TENANT_HEADER:
+  origin: from-solution
+  requirements:
+    - framework-runtime:requirements.auth.caller-from-token
+AUTH0_CLAIM_SUFFIXES:
+  origin: own
+Auth0CallerClaims:
+  origin: specialist
+  specialist: security
+  decision: >-
+    the plain scope claim is read, for scopes only, and the Auth0
+    setup must limit who gets which scope and whose consent is skipped
+  why: >-
+    the provider already enforces grants and consent on scope, and a
+    namespaced copy written by the stub could bypass both
+  checked:
+    - spec/api.d.ts
+    - framework-runtime:solution-spec.components.jwt-tenant-auth
+    - framework-runtime:requirements.auth.scope-by-effect
+  date: 2026-12-14
+createTokenCheck:
+  origin: specialist
+  specialist: security
+  decision: >-
+    settings are checked when it runs, types included, and a missing
+    or empty audience or a namespace on Auth0's own domains throws
+  why: >-
+    the JWT library skips the audience check when none is given, which
+    would accept tokens meant for other services
+  checked:
+    - spec/api.d.ts
+    - src/token-check.ts:94
+    - src/claims.ts:44-68
+    - framework-runtime:requirements.auth.valid-token
+  date: 2026-12-14
+TokenCheck:
+  origin: specialist
+  specialist: security
+  decision: >-
+    any malformed tenant key means no tenant; keys refresh at 5 and
+    drop at 10 minutes; exp at most 24 h 5 min ahead and after iat;
+    asymmetric algorithms only; one key fetch per 30 s; other badly
+    shaped claims give less access, never unauthenticated
+  why: >-
+    a writer's fault must not pick the tenant, a leaked key must stop
+    working soon, and an old token must not bring back old roles
+  checked:
+    - spec/api.d.ts
+    - src/claims.ts:113-131
+    - src/issuer-keys.ts:6-8
+    - framework-runtime:requirements.auth.valid-token
+    - framework-runtime:requirements.auth.caller-from-token
+  date: 2026-12-14
+IssuerKeysUnavailableError:
+  origin: specialist
+  specialist: security
+  decision: thrown once the held keys are 10 minutes old, not an hour
+  why: >-
+    with stale keys the service can't tell a withdrawn key from a good
+    one, and the requirement wants an internal error then
+  checked:
+    - spec/api.d.ts
+    - framework-runtime:requirements.auth.valid-token
+  date: 2026-12-14
+callerOrRefusal:
+  origin: own
+startLocalIssuer:
+  origin: specialist
+  specialist: security
+  decision: >-
+    upheld, with one clause changed: each start makes a new key with a
+    new key ID, and a token check that holds the old keys may accept
+    its tokens for up to 10 minutes after it closes or restarts
+  why: >-
+    the contract promised a cut-off it doesn't give; the delay itself
+    is fine, since it only affects development and tests
+  checked:
+    - spec/api.d.ts
+    - src/local-issuer.ts
+    - src/mode.ts
+    - src/token-check.ts:258-308
+    - src/index.ts
+    - package.json
+    - test/unit/local-issuer.test.ts
+    - test/unit/modes-expiry-keys.test.ts:76-113
+  date: 2026-12-14

@@ -1,0 +1,212 @@
+{
+  "version": 1,
+  "reviewer": "clara",
+  "skill": "spec-component",
+  "scope": "jwt-tenant-auth",
+  "rated": "2026-12-14",
+  "items": {
+    "TENANT_HEADER": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "from-solution",
+          "requirements": [
+            "framework-runtime:requirements.auth.caller-from-token"
+          ],
+          "why": "The cited requirement names the header; the constant only restates it"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Taken straight from the requirement"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "Every surface and client sends it, so renaming later touches all of them"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "Nothing left to decide beyond the requirement"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    },
+    "AUTH0_CLAIM_SUFFIXES": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "No decision recorded for the suffix names"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Names are explicit, exact-match and owned here as the plan's connection says; the earlier miss was that nobody named them"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "The membership stub writes these names, so changing them means changing the stub and reissuing tokens"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "Choosing claim suffix spellings is not a functionality, usability or architecture call"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "Auth0CallerClaims": {
+      "factors": {
+        "decided": {
+          "value": "partly",
+          "origin": "specialist",
+          "why": "The specialist decided the scope claim only; claim shapes, omission rules and the token length limit are the agent's"
+        },
+        "uncertainty": {
+          "value": "medium",
+          "why": "The type requires claims the prose says may be left out, and the writer gets no limit it can check or rule for users over it"
+        },
+        "impact": {
+          "value": "high",
+          "why": "The token data shape the stub and reader share; a mismatch locks users out at stakes that span every service"
+        },
+        "leverage": {
+          "value": "high",
+          "why": "What happens to a user whose memberships don't fit, and the stub/reader split, are functionality and architecture"
+        }
+      },
+      "specialist": null,
+      "level": "review",
+      "route": "reviewer",
+      "step": 3
+    },
+    "createTokenCheck": {
+      "factors": {
+        "decided": {
+          "value": "partly",
+          "origin": "specialist",
+          "why": "Settings validation decided by the specialist; the agent added lazy key fetching and the note on what TokenCheck does"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Fetching keys on first use is the usual choice, and the tags now say partly, matching TokenCheck"
+        },
+        "impact": {
+          "value": "low",
+          "why": "When keys are first fetched is internal and easy to change"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "The added part decides no functionality or usability"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "TokenCheck": {
+      "factors": {
+        "decided": {
+          "value": "partly",
+          "origin": "specialist",
+          "why": "Validity, key timing and malformed claims decided by the specialist; tenant picking, outcomes and the caller split are the agent's"
+        },
+        "uncertainty": {
+          "value": "medium",
+          "why": "Dropping undeclared roles is left to each surface, and mode plus the success tenant list have no requester"
+        },
+        "impact": {
+          "value": "high",
+          "why": "The contract all five surfaces build on, guarding the tenant wall at high stakes"
+        },
+        "leverage": {
+          "value": "high",
+          "why": "Which tenant a request runs in and which component drops roles are functionality and general architecture"
+        }
+      },
+      "specialist": null,
+      "level": "review",
+      "route": "reviewer",
+      "step": 3
+    },
+    "IssuerKeysUnavailableError": {
+      "factors": {
+        "decided": {
+          "value": "partly",
+          "origin": "specialist",
+          "why": "The 10-minute limit was decided by the specialist; the conditions and message follow the requirement and TokenCheck"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "The internal-error semantics come from the requirement"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "Surfaces map it to their internal error, so changing it ripples a little"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "A mechanism detail outside the reviewer's areas"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "callerOrRefusal": {
+      "factors": {
+        "decided": {
+          "value": "no",
+          "origin": "own",
+          "why": "No decision recorded"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Follows the component's owns list; the 30 s process-wide throttle is unsourced but low-stakes"
+        },
+        "impact": {
+          "value": "low",
+          "why": "A helper and log levels, easy to change later"
+        },
+        "leverage": {
+          "value": "low",
+          "why": "Error plumbing, not functionality, usability or architecture"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 4
+    },
+    "startLocalIssuer": {
+      "factors": {
+        "decided": {
+          "value": "yes",
+          "origin": "specialist",
+          "why": "The security specialist, which decides alone, upheld the whole item and its one changed clause is in the text"
+        },
+        "uncertainty": {
+          "value": "low",
+          "why": "Follows the owns list: named mode only, fresh key, loopback http, separate entry point"
+        },
+        "impact": {
+          "value": "medium",
+          "why": "Every surface's tests build on it, and leaking it into production would issue trusted tokens"
+        },
+        "leverage": {
+          "value": "medium",
+          "why": "Automated testing approaches are a specialty of the reviewer"
+        }
+      },
+      "specialist": null,
+      "level": "skip",
+      "route": "reviewer",
+      "step": 1
+    }
+  }
+}

@@ -1,0 +1,94 @@
+format: https://github.com/clarabstract/solution-planner/blob/v0.3/references/solution-spec-format.md
+solution: framework-runtime
+
+components:
+  jwt-tenant-auth:
+    kind: library
+    action: build
+    purpose: >
+      Turns a request's bearer token into the caller it speaks for
+    owns:
+      - which tokens are valid, and how far ahead one may expire
+      - the list of trusted issuers, matched exactly as written
+      - checking each token against the keys of the issuer it names
+      - when an issuer's keys are fetched, kept and dropped
+      - the caller's user, tenant and roles as the token gives them
+      - the Tenant-Id header as how a request names its tenant
+      - the tenant a request may run in
+      - the default tenant the token marks
+      - refusing a token with no user, no tenant or a stray default
+      - checking for the user before the tenant
+      - moving a caller into another tenant its token lists
+      - the scopes handed on with the caller
+      - turning a check's result into a caller or a refusal
+      - logging a check that failed, without flooding the log
+      - mapping each provider's claims to the caller
+      - the names and shapes of the claims each mapping reads, which
+        whatever writes them follows
+      - keeping those names apart, by namespace, from any claim the
+        provider itself writes or a user or client can set, except the
+        standard scope claim, which the provider writes and which only
+        ever gives scopes
+      - a local token issuer for development and tests
+      - plain-http keys and that issuer only in a named mode
+      - that issuer's signing key, made afresh each time it starts
+    does-not:
+      - decide which operations a role may call
+      - issue tokens outside development and tests
+      - report failures in any surface's format
+      - forward a caller's token anywhere
+    requirements:
+      - requirements.auth.valid-token
+      - requirements.auth.caller-from-token
+      - requirements.auth.refused-before-body
+      - requirements.auth.scope-by-effect
+    why-separate: >
+      A different trust boundary, and a change of token provider
+      changes only this component and its claims mapping
+
+connections:
+  host-sets-up-token-check:
+    from: components.service-surfaces-host
+    to: components.jwt-tenant-auth
+    uses:
+      - set up the token check from the settings
+      - list the trusted issuers
+      - authenticate a request's headers
+    contract-owner: components.jwt-tenant-auth
+  graphql-authenticates:
+    from: components.graphql-surface
+    to: components.jwt-tenant-auth
+    uses: [authenticate a request's headers]
+    contract-owner: components.jwt-tenant-auth
+  connect-authenticates:
+    from: components.connect-surface
+    to: components.jwt-tenant-auth
+    uses: [authenticate a request's headers]
+    contract-owner: components.jwt-tenant-auth
+  mcp-authenticates:
+    from: components.mcp-tools-surface
+    to: components.jwt-tenant-auth
+    uses:
+      - authenticate a request's headers
+      - move the caller into a tenant a tool call names
+    contract-owner: components.jwt-tenant-auth
+  rest-authenticates:
+    from: components.rest-surface
+    to: components.jwt-tenant-auth
+    uses: [authenticate a request's headers]
+    contract-owner: components.jwt-tenant-auth
+  jsonrpc-authenticates:
+    from: components.jsonrpc-surface
+    to: components.jwt-tenant-auth
+    uses: [authenticate a request's headers]
+    contract-owner: components.jwt-tenant-auth
+  auth-reads-issuer-keys:
+    from: components.jwt-tenant-auth
+    to: components.auth0
+    uses: [fetch the published signing keys]
+    contract-owner: components.auth0
+  stub-follows-claims-mapping:
+    from: components.auth0-membership-stub
+    to: components.jwt-tenant-auth
+    uses: [the names and shapes of the claims the Auth0 mapping reads]
+    contract-owner: components.jwt-tenant-auth

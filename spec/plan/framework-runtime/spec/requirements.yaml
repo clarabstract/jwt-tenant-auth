@@ -1,0 +1,57 @@
+# Requirement statements of the framework-runtime solution, as its
+# statement script prints them. Statements only, never cases.
+auth:
+  caller-from-token: >
+    The caller's user, tenant and roles come only from the token.
+    The user is the internal user ID the token carries, never the
+    provider's own subject, and a token that carries none is refused
+    as unauthenticated, whatever else it holds: that is checked
+    first. A request may name the tenant it is for, and runs only if
+    the token lists the caller in that tenant. Every surface takes
+    the name in the request's Tenant-Id header. An MCP client often
+    can't set a header, so over MCP the tenant argument of a tool
+    call names it just as well. Nothing else in a request picks the
+    tenant. A request that names none runs in the tenant the token
+    marks as the default, or in its only tenant; if the token lists
+    several and marks none, the call is refused as bad input. A
+    token that carries a user but lists no tenant, or marks a
+    default it doesn't list, is refused as not allowed. The caller's
+    roles are those the token lists for that tenant that the
+    service's schema declares. Any other role name is dropped,
+    whatever it looks like, and never makes the token invalid. Roles
+    that aren't given as a list count as none for that tenant.
+  refused-before-body: >
+    Someone without a valid token can't reach a service's request
+    parsers or make it do meaningful work. Nothing they send beyond
+    a request's headers is parsed or kept, on any surface, and they
+    are refused without the service waiting for, or asking for, the
+    rest. The same holds for a token that carries no user or lists
+    no tenant.
+  scope-by-effect: >
+    A query needs the service's read scope, and a mutation needs its
+    write scope, whether it writes or destroys. Neither scope
+    implies the other, and a scope counts only when the token grants
+    exactly that name. A call without the scope it needs is refused
+    as not allowed, whatever the caller's roles, and changes
+    nothing. Over MCP that refusal is the challenge that names the
+    missing scope.
+  valid-token: >
+    Only a caller holding a token that one of the service's trusted
+    issuers issued for this service, and that is still in date, can
+    run an operation or learn anything from the service, on any
+    surface. The token travels as a bearer token in the
+    Authorization header and nowhere else. A request without a valid
+    one is refused as unauthenticated, in its surface's own form,
+    the same whether or not what it names exists; only the login
+    discovery document is served without one. Nobody gets a token
+    accepted by forging it, by borrowing one meant for another
+    issuer or another service, by pointing the service at keys of
+    their own, or by making one that never lapses, and a key its
+    issuer withdraws stops working soon after. A service can't end
+    up trusting development keys by accident: unless it is
+    explicitly started for development or testing, it is in
+    production. When the service can't tell whether a token is good,
+    because its issuer can't be reached or its key may be new, the
+    call fails as an internal error and not as unauthenticated, so
+    the caller retries and doesn't log in again; and a caller can't
+    make the service pester an issuer for keys.
