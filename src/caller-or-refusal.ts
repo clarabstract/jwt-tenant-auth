@@ -1,4 +1,4 @@
-import { logFailedCheck, withoutTokens } from './failure-log.ts';
+import { cleanedContext, logFailedCheck, withoutTokens } from './failure-log.ts';
 import type { Authenticated, AuthenticateResult, CheckFailed, FailureLogger, Refused } from './types.ts';
 
 const REFUSALS: ReadonlySet<unknown> = new Set<Refused['outcome']>(['unauthenticated', 'badInput', 'notAllowed']);
@@ -31,7 +31,7 @@ export async function callerOrRefusal(
   if (isAuthenticated(result) || isRefused(result)) return result;
   const { ok, outcome } = (result ?? {}) as { ok?: unknown; outcome?: unknown };
   logger.error('authenticate returned something that is neither a caller nor a refusal', {
-    ...context,
+    ...cleanedContext(context),
     ok: typeof ok === 'boolean' ? ok : typeof ok,
     outcome: typeof outcome === 'string' ? withoutTokens(outcome) : typeof outcome,
   });

@@ -4,6 +4,7 @@
 // logged at warn, without one, at most once per 30 seconds.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { inspect } from 'node:util';
 import { callerOrRefusal, IssuerKeysUnavailableError, type FailureLogger } from '../../src/index.ts';
 
 const ISSUER_KEYS_LOG_INTERVAL_MS = 30_000;
@@ -65,5 +66,98 @@ describe('logging a check that failed', () => {
     assert.equal(logger.entries.length, 3);
     assert.ok(logger.entries.every((e) => e.level === 'error' && e.message === 'authenticate failed'));
     assert.match(JSON.stringify(logger.entries[0]!.details), /stack/);
+  });
+});
+
+describe('keeping tokens out of the log', () => {
+  const b64 = (text: string) => Buffer.from(text).toString('base64url');
+  const SIGNATURE = 'c2lnbmF0dXJlLW9mLXRoZS10b2tlbg';
+  const tokenOf = (open: string) => `${b64(`${open}alg":"RS256","kid":"k"}`)}.${b64(`${open}sub":"someone"}`)}.${SIGNATURE}`;
+  const token = tokenOf('{"');
+
+  /** Everything the logger got, at full depth: JSON shows a `Headers` as `{}`. */
+  const shown = (entries: unknown) => inspect(entries, { depth: Infinity, showHidden: true, maxStringLength: Infinity, maxArrayLength: Infinity });
+  function assertNoToken(entries: unknown): void {
+    const text = shown(entries);
+    for (const part of token.split('.')) assert.ok(!text.includes(part), text);
+  }
+
+  const unavailableNow = () => new IssuerKeysUnavailableError('no keys from https://a.example/jwks.json');
+  /** The three ways a check fails, each with a log line of its own. */
+  const failures: Record<string, () => Promise<never>> = {
+    'a check that throws': () => Promise.reject(new Error('broken')),
+    'issuer keys that are unavailable': () => Promise.reject(unavailableNow()),
+    'a result that is neither': async () => ({ ok: 'odd' }) as never,
+  };
+
+  const loop: Record<string, unknown> = { token };
+  loop['self'] = loop;
+  const contexts: Record<string, Record<string, unknown>> = {
+    'a string': { authorization: `Bearer ${token}`, bare: token },
+    "an address's query": { path: `/mcp?access_token=${token}&x=1` },
+    "a field's name": { [token]: 1, inner: { [`Bearer ${token}`]: 1 } },
+    'an object and an array': { request: { headers: [{ authorization: token }, [token]] } },
+    'an error': { failure: new TypeError(`bad ${token}`, { cause: new Error(token) }) },
+    'objects of other kinds': {
+      headers: new Headers({ authorization: `Bearer ${token}` }),
+      url: new URL(`https://a.example/?t=${token}`),
+      map: new Map([[token, token]]),
+      bytes: Buffer.from(token),
+      get: () => token,
+      symbol: Symbol(token),
+    },
+    itself: loop,
+  };
+
+  let clock = 3e15;
+  for (const [failure, check] of Object.entries(failures)) {
+    for (const [where, context] of Object.entries(contexts)) {
+      it(`takes a token in ${where} out of the context of ${failure}`, async (t) => {
+        // Each on its own far-off clock, so the warn limit never hides a line.
+        t.mock.timers.enable({ apis: ['Date'], now: (clock += 1e9) });
+        const logger = memoryLogger();
+        assert.deepEqual(await callerOrRefusal(check, logger, context), { ok: false, outcome: 'internal' });
+        assert.equal(logger.entries.length, 1);
+        assertNoToken(logger.entries);
+      });
+    }
+  }
+
+  it('logs the rest of a context as it is, an object of another kind by its type, and five levels at most', async () => {
+    const logger = memoryLogger();
+    const context = { path: '/x', n: 1, big: 2n, yes: true, nothing: null, missing: undefined, list: ['a', { b: 'c' }], url: new URL('https://a.example/'), deep: { 2: { 3: { 4: { 5: {} } } } } };
+    await failWith(logger, new Error('broken'), context);
+    const { error: _error, ...logged } = logger.entries[0]!.details!;
+    assert.deepEqual(logged, { ...context, url: 'object', deep: { 2: { 3: { 4: { 5: 'object' } } } } });
+    assert.ok(context.url instanceof URL, 'the context itself is left alone');
+  });
+
+  it("takes a token out of an error's name", async () => {
+    const logger = memoryLogger();
+    const error = new Error('broken', { cause: Object.assign(new Error('inner'), { name: token }) });
+    error.name = `Failed ${token}`;
+    await failWith(logger, error);
+    assertNoToken(logger.entries);
+    assert.equal((logger.entries[0]!.details?.['error'] as { name: string }).name, 'Failed [token]');
+  });
+
+  it('recognises a token whose JSON has white space after the brace', async () => {
+    for (const open of ['{"', '{ "', '{\n"', '{\r\n"', '{\t"']) {
+      const spaced = tokenOf(open);
+      for (const before of ['', 'Bearer ', '/x?t=', 'Bearer%20']) {
+        const logger = memoryLogger();
+        await failWith(logger, new Error(before + spaced), { path: before + spaced });
+        const text = shown(logger.entries);
+        for (const part of spaced.split('.')) assert.ok(!text.includes(part), `${JSON.stringify(open)} after ${JSON.stringify(before)}: ${text}`);
+      }
+    }
+  });
+
+  it('leaves ordinary text and addresses alone', async () => {
+    const logger = memoryLogger();
+    const text = 'GET https://eyes.example.test/.well-known/jwks.json failed';
+    await failWith(logger, new Error(text), { path: text });
+    assert.equal(logger.entries[0]!.details?.['path'], text);
+    assert.equal((logger.entries[0]!.details?.['error'] as { message: string }).message, text);
   });
 });

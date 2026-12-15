@@ -4,6 +4,8 @@ import type { FailureLogger } from './types.ts';
 const ISSUER_KEYS_LOG_INTERVAL_MS = 30_000;
 /** How many causes deep an error is logged; a chain of causes can be a loop. */
 const MAX_CAUSE_DEPTH = 5;
+/** How many levels deep a context is logged; it can be a loop. */
+const MAX_CONTEXT_DEPTH = 5;
 
 // Process-wide, so every caller of the token check in one service (each
 // surface and the host's router) shares it.
@@ -19,7 +21,7 @@ let last = { at: -Infinity, suppressed: 0 };
  */
 export function logFailedCheck(logger: FailureLogger, error: unknown, context: Record<string, unknown>): void {
   if (!(error instanceof Error && error.name === 'IssuerKeysUnavailableError')) {
-    logger.error('authenticate failed', { ...context, error: errorDetails(error) });
+    logger.error('authenticate failed', { ...cleanedContext(context), error: errorDetails(error) });
     return;
   }
   const now = Date.now();
@@ -30,7 +32,7 @@ export function logFailedCheck(logger: FailureLogger, error: unknown, context: R
   const suppressed = last.suppressed;
   last = { at: now, suppressed: 0 };
   logger.warn("a token's issuer keys are unavailable; answered as an internal error", {
-    ...context,
+    ...cleanedContext(context),
     error: { name: error.name, message: withoutTokens(error.message) },
     suppressed,
   });
@@ -38,7 +40,32 @@ export function logFailedCheck(logger: FailureLogger, error: unknown, context: R
 
 /** Text with anything that looks like a bearer token or a JWT taken out. */
 export function withoutTokens(text: string): string {
-  return text.replace(/\beyJ[\w-]*\.[\w.-]*/g, '[token]').replace(/\b(Bearer) +[^\s"',]+/gi, '$1 [token]');
+  return (
+    text
+      // A whole JWT. Its parts start with `{` and then a quote or white space,
+      // which encode as `ey` or `ew`. It may follow a percent-encoded character.
+      .replace(/(?:(?<![\w-])|(?<=%[\da-f]{2}))e[wy][\w-]{6,}\.e[wy][\w-]{6,}\.[\w-]*/gi, '[token]')
+      // The start of one that was cut short.
+      .replace(/\beyJ[\w-]*\.[\w.-]*/g, '[token]')
+      .replace(/\b(Bearer) +[^\s"',]+/gi, '$1 [token]')
+  );
+}
+
+/** A caller's context, safe to log: see `callerOrRefusal`. */
+export function cleanedContext(context: Record<string, unknown>): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(context).map(([name, value]) => [withoutTokens(name), cleaned(value, 1)]));
+}
+
+function cleaned(value: unknown, depth: number): unknown {
+  if (typeof value === 'string') return withoutTokens(value);
+  if (typeof value === 'function' || typeof value === 'symbol') return typeof value;
+  if (value === null || typeof value !== 'object') return value;
+  if (value instanceof Error) return errorDetails(value);
+  if (depth >= MAX_CONTEXT_DEPTH) return typeof value;
+  if (Array.isArray(value)) return value.map((item) => cleaned(item, depth + 1));
+  const prototype: unknown = Object.getPrototypeOf(value);
+  if (prototype !== null && prototype !== Object.prototype) return typeof value;
+  return Object.fromEntries(Object.entries(value).map(([name, item]) => [withoutTokens(name), cleaned(item, depth + 1)]));
 }
 
 // Only these fields of an error are logged, and only the type of a thrown
@@ -47,7 +74,7 @@ export function withoutTokens(text: string): string {
 function errorDetails(error: unknown, depth = 0): Record<string, unknown> {
   if (!(error instanceof Error)) return { thrown: typeof error === 'string' ? withoutTokens(error) : typeof error };
   const out: Record<string, unknown> = {
-    name: error.name,
+    name: withoutTokens(String(error.name)),
     message: withoutTokens(String(error.message)),
     stack: withoutTokens(String(error.stack)),
   };
