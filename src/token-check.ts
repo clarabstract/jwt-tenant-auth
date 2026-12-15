@@ -1,7 +1,7 @@
 import { decodeJwt, decodeProtectedHeader, errors, jwtVerify, type JWTPayload, type JWTVerifyOptions } from 'jose';
 import { claimsReaderFor, type ClaimsReader, type TokenIdentity } from './claims.ts';
 import { normalizeRequestedId } from './ids.ts';
-import { createIssuerKeys, IssuerKeysUnavailableError, type IssuerKeys } from './issuer-keys.ts';
+import { createIssuerKeys, IssuerKeysUnavailableError, type IssuerKeys, type IssuerKeysOptions } from './issuer-keys.ts';
 import { isLoopbackHost, runModeOf, type RunMode } from './mode.ts';
 import type { AuthenticateResult, Caller, Refused, RequestHeaders, TokenCheck, TokenCheckSettings } from './types.ts';
 
@@ -70,14 +70,25 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
   const { audience, trustedIssuers } = settings ?? ({} as TokenCheckSettings);
   const mode = runModeOf(settings?.mode);
   const now = settings?.now ?? (() => Date.now());
+  const elapsed = settings?.elapsed;
   const fetchImpl = settings?.fetch;
 
   if (typeof audience !== 'string' || audience === '') throw new TypeError('settings.audience must be a non-empty string');
   if (typeof now !== 'function') throw new TypeError('settings.now must be a function');
+  if (elapsed !== undefined && typeof elapsed !== 'function') throw new TypeError('settings.elapsed must be a function');
   if (fetchImpl !== undefined && typeof fetchImpl !== 'function') throw new TypeError('settings.fetch must be a function');
   if (!Array.isArray(trustedIssuers) || trustedIssuers.length === 0) {
     throw new TypeError('settings.trustedIssuers must list at least one issuer');
   }
+
+  // Only the hooks the caller gave. Passing on the default `now` would make
+  // it the measure of elapsed time too, in place of one that setting the
+  // system clock doesn't change.
+  const hooks: IssuerKeysOptions = {
+    ...(settings.now ? { now: settings.now } : {}),
+    ...(elapsed ? { elapsed } : {}),
+    ...(fetchImpl ? { fetch: fetchImpl } : {}),
+  };
 
   const issuers = new Map<string, IssuerEntry>();
   for (const trusted of trustedIssuers) {
@@ -87,7 +98,7 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     assertIssuerUrl(issuer, mode);
     issuers.set(issuer, {
       issuer,
-      keys: createIssuerKeys(parseKeysUrl(trusted.keysUrl, issuer, mode), { now, ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
+      keys: createIssuerKeys(parseKeysUrl(trusted.keysUrl, issuer, mode), hooks),
       readClaims: claimsReaderFor(trusted.claims),
     });
   }
@@ -113,15 +124,17 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     const entry = typeof iss === 'string' ? issuers.get(iss) : undefined;
     if (!entry) return refuse('unauthenticated', MESSAGES.invalidToken);
 
-    const nowMs = now();
     let payload: Record<string, unknown>;
     const verifyOptions: JWTVerifyOptions = {
       algorithms: [...ALLOWED_ALGORITHMS],
       issuer: entry.issuer,
       audience,
       requiredClaims: ['exp', 'iat'],
-      currentDate: new Date(nowMs),
-      clockTolerance: 0,
+      currentDate: new Date(now()),
+      // jose rounds the clock down to the second, which would refuse an `nbf`
+      // with a fraction too long. This second of grace is safe only because
+      // `exp` and `nbf` are both checked exactly below.
+      clockTolerance: 1,
     };
     try {
       try {
@@ -140,11 +153,14 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
       // RSA key under 2048 bits.
       return refuse('unauthenticated', MESSAGES.invalidToken);
     }
-    // jose has checked that exp and iat are numbers, and exp and nbf against
-    // the clock in whole seconds. exp is checked again here to the
-    // millisecond. Written so that a NaN refuses.
-    const { exp, iat } = payload as { exp: number; iat: number };
-    if (exp * 1000 <= nowMs) return refuse('unauthenticated', MESSAGES.expiredToken);
+    // jose has checked that these are numbers, nbf where it is there. The
+    // clock is read again: fetching the issuer's keys may have taken seconds,
+    // and a token that expired meanwhile is not valid. Written so that a NaN
+    // refuses.
+    const nowMs = now();
+    const { exp, iat, nbf } = payload as { exp: number; iat: number; nbf?: number };
+    if (!(exp * 1000 > nowMs)) return refuse('unauthenticated', MESSAGES.expiredToken);
+    if (nbf !== undefined && !(nbf * 1000 <= nowMs)) return refuse('unauthenticated', MESSAGES.invalidToken);
     if (!(exp * 1000 - nowMs <= MAX_LIFETIME_S * 1000 && exp - iat <= MAX_LIFETIME_S)) {
       return refuse('unauthenticated', MESSAGES.invalidToken);
     }

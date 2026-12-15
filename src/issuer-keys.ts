@@ -28,7 +28,10 @@ type LocalKeySet = ReturnType<typeof createLocalJWKSet>;
 type VerifyKey = Awaited<ReturnType<LocalKeySet>>;
 
 export interface IssuerKeysOptions {
+  /** The system clock, in milliseconds since the epoch. */
   now?: () => number;
+  /** Milliseconds since any fixed moment, never going back. Default: `now` when that is given, or else a clock that setting the system clock doesn't change. */
+  elapsed?: () => number;
   fetch?: typeof fetch;
 }
 
@@ -40,8 +43,10 @@ interface FetchedKeys {
   find: LocalKeySet;
   /** Every key ID in the set, usable for a token's algorithm or not. */
   ids: ReadonlySet<unknown>;
-  /** When the fetch that gave them began. */
+  /** When the fetch that gave them began, by the system clock. */
   fetchedAt: number;
+  /** The same moment, by elapsed time. */
+  fetchedAtElapsed: number;
 }
 
 /**
@@ -52,10 +57,12 @@ interface FetchedKeys {
  * costs the issuer one request per cooldown window.
  */
 export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}): IssuerKeys {
-  const now = options.now ?? Date.now;
+  const now = options.now ?? (() => Date.now());
+  const elapsed = options.elapsed ?? options.now ?? (() => performance.now());
   const fetchImpl = options.fetch ?? fetch;
   const href = keysUrl.href;
   let latest: FetchedKeys | undefined;
+  // By elapsed time, so that setting the system clock never allows a fetch early.
   let attemptedAt: number | undefined;
   // Whether the last fetch attempt failed: the issuer is unreachable (or
   // serving junk) until a fetch works again.
@@ -63,27 +70,27 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
   let pending: Promise<FetchedKeys> | undefined;
 
   function coolingDown(): boolean {
-    if (attemptedAt === undefined) return false;
-    const elapsed = now() - attemptedAt;
-    // A clock that went backwards ends the cooldown rather than extending it forever.
-    return elapsed >= 0 && elapsed < KEY_FETCH_COOLDOWN_MS;
+    return attemptedAt !== undefined && elapsed() - attemptedAt < KEY_FETCH_COOLDOWN_MS;
   }
 
-  /** Fetches the keys, or joins a fetch already running. Gives undefined, without fetching, while cooling down. */
-  async function refetch(): Promise<FetchedKeys | undefined> {
-    if (!pending) {
-      if (coolingDown()) return undefined;
-      const startedAt = now();
-      attemptedAt = startedAt;
-      const current = load(startedAt).finally(() => {
-        if (pending === current) pending = undefined;
-      });
-      pending = current;
-    }
-    return pending;
+  /**
+   * Fetches the keys, or joins a fetch already running. Gives undefined,
+   * without fetching, while cooling down. `joined` says the fetch began
+   * before this call: the issuer may have published a key since it answered.
+   */
+  async function refetch(): Promise<{ keys: FetchedKeys; joined: boolean } | undefined> {
+    if (pending) return { keys: await pending, joined: true };
+    if (coolingDown()) return undefined;
+    const startedAt = { fetchedAt: now(), fetchedAtElapsed: elapsed() };
+    attemptedAt = startedAt.fetchedAtElapsed;
+    const current = load(startedAt).finally(() => {
+      if (pending === current) pending = undefined;
+    });
+    pending = current;
+    return { keys: await current, joined: false };
   }
 
-  async function load(startedAt: number): Promise<FetchedKeys> {
+  async function load(startedAt: Pick<FetchedKeys, 'fetchedAt' | 'fetchedAtElapsed'>): Promise<FetchedKeys> {
     let json: unknown;
     try {
       json = await fetchKeySet(href, fetchImpl);
@@ -95,7 +102,7 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
       const find = createLocalJWKSet(json as Parameters<typeof createLocalJWKSet>[0]);
       // Their age counts from before the request: the issuer may withdraw a
       // key any time after it has written its answer.
-      latest = { find, ids: new Set(find.jwks().keys.map((key) => key.kid)), fetchedAt: startedAt };
+      latest = { find, ids: new Set(find.jwks().keys.map((key) => key.kid)), ...startedAt };
     } catch (cause) {
       lastAttemptFailed = true;
       throw new IssuerKeysUnavailableError(`The signing keys at ${href} are not a valid JWK Set`, { cause });
@@ -105,25 +112,26 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
   }
 
   /**
-   * The last keys, if they are younger than `maxAge`. Keys from the future
-   * are never young enough: the clock went backwards, so their real age is
-   * unknown.
+   * The last keys, if they are younger than `maxAge`. They are as old as the
+   * longer of two measures: elapsed time can stop while the machine is
+   * suspended, and the system clock can be set back.
    */
   function keysYoungerThan(maxAge: number): FetchedKeys | undefined {
     if (!latest) return undefined;
-    const age = now() - latest.fetchedAt;
-    return age >= 0 && age < maxAge ? latest : undefined;
+    const age = Math.max(elapsed() - latest.fetchedAtElapsed, now() - latest.fetchedAt);
+    return age < maxAge ? latest : undefined;
   }
 
   async function getKey(header: JWSHeaderParameters, token: FlattenedJWSInput): Promise<VerifyKey> {
     // Whether this very call fetched the keys it looks in: a key missing
-    // from keys fetched just now isn't "new", it is unknown.
+    // from keys asked for after the token came isn't "new", it is unknown.
+    // Keys from a fetch this call only joined don't count.
     let fetchedByThisCall = false;
     let keys = keysYoungerThan(KEYS_REFRESH_AFTER_MS);
     if (!keys) {
       let failure: unknown;
       try {
-        fetchedByThisCall = (await refetch()) !== undefined;
+        fetchedByThisCall = (await refetch())?.joined === false;
       } catch (error) {
         failure = error;
       }
@@ -149,7 +157,8 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
       // cooldown, the last attempt says why the key couldn't be looked for.
       const fresh = await refetch();
       if (!fresh) throw lastAttemptFailed ? unreachable(error) : tooSoon(error);
-      return await fresh.find(header, token);
+      if (fresh.joined && !fresh.keys.ids.has(header.kid)) throw tooSoon(error);
+      return await fresh.keys.find(header, token);
     }
   }
 

@@ -153,6 +153,41 @@ describe('the token lifetime', () => {
     }
   });
 
+  it('judges the expiry after the key fetch, not before it', async () => {
+    for (const duplicate of [false, true]) {
+      for (const [left, accepted] of [[2, false], [4, false], [5, true], [10, true]] as const) {
+        const server = await fakeKeyServer();
+        const slowFetch = (async (input: string | URL) => {
+          const { keys } = (await (await server.fetch(input)).json()) as { keys: unknown[] };
+          server.tick(4_000);
+          return new Response(JSON.stringify({ keys: duplicate ? [...keys, ...keys] : keys }));
+        }) as typeof fetch;
+        const token = await server.sign(server.payload(AUDIENCE, user, home, { exp: server.nowS() + left }));
+        const result = await checkFor(server, { fetch: slowFetch }).authenticate(bearer(token));
+        if (accepted) assertCaller(result);
+        else assertRefused(result, 'unauthenticated');
+      }
+    }
+  });
+
+  it('checks a fractional not-before time to the millisecond', async () => {
+    const server = await fakeKeyServer();
+    const check = checkFor(server);
+    const token = await server.sign(server.payload(AUDIENCE, user, home, { nbf: server.nowS() + 0.5 }));
+    server.tick(499);
+    assertRefused(await check.authenticate(bearer(token)), 'unauthenticated');
+    server.tick(1);
+    assertCaller(await check.authenticate(bearer(token)));
+  });
+
+  it('refuses a not-before time that is not a number', async () => {
+    const server = await fakeKeyServer();
+    const check = checkFor(server);
+    for (const nbf of ['0', null, [0], true]) {
+      assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { nbf })))), 'unauthenticated');
+    }
+  });
+
   it('checks a fractional expiry to the millisecond', async () => {
     const server = await fakeKeyServer();
     const check = checkFor(server);
@@ -410,6 +445,35 @@ describe('fetching the keys', () => {
     assert.equal(server.keyFetches(), fetches);
     // Meanwhile a token whose key is known still works.
     assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home), knownKey))));
+  });
+
+  it('measures elapsed time apart from the system clock when given no hook for either', async (t) => {
+    const server = await fakeKeyServer();
+    t.mock.timers.enable({ apis: ['Date'], now: server.state.clock });
+    const check = createTokenCheck({ audience: AUDIENCE, trustedIssuers: [server.trustedIssuer], fetch: server.fetch });
+    const now = async () => {
+      server.state.clock = Date.now();
+      return check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home))));
+    };
+    assertCaller(await now());
+    server.state.down = true;
+    t.mock.timers.setTime(Date.now() - 60 * 60_000);
+    assertCaller(await now());
+    assert.equal(server.keyFetches(), 1);
+  });
+
+  it('takes its measure of elapsed time from the hook', async () => {
+    const server = await fakeKeyServer();
+    let elapsed = 0;
+    const check = checkFor(server, { elapsed: () => elapsed });
+    const now = async () => check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home))));
+    assertCaller(await now());
+    server.tick(-60 * 60_000);
+    assertCaller(await now());
+    assert.equal(server.keyFetches(), 1);
+    elapsed = KEYS_REFRESH_AFTER_MS;
+    assertCaller(await now());
+    assert.equal(server.keyFetches(), 2);
   });
 
   it('fails as an internal error when no keys were ever fetched', async () => {

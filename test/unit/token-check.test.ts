@@ -360,7 +360,7 @@ describe('key rotation and the refetch limit', () => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const issuer = await startSigningIssuer({ algorithm: 'ES256' });
     try {
-      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
+      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer], now: () => Date.now() });
       const issue = () => issuer.issueToken(request());
       assertCaller(await check.authenticate(bearer(await issue())));
       assert.equal(issuer.keyFetches, 1);
@@ -392,14 +392,19 @@ describe('key rotation and the refetch limit', () => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const issuer = await startSigningIssuer({ algorithm: 'ES256' });
     try {
-      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
+      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer], now: () => Date.now() });
       assertCaller(await check.authenticate(bearer(await issuer.issueToken(request()))));
       t.mock.timers.tick(30_000);
       const fakes = await Promise.all(
         Array.from({ length: 50 }, (_, i) => issuer.signToken(validPayload(issuer), { kid: `made-up-${i}` })),
       );
-      const results = await Promise.all(fakes.map((f) => check.authenticate(bearer(f))));
-      for (const r of results) assertRefused(r, 'unauthenticated');
+      const results = await Promise.allSettled(fakes.map((f) => check.authenticate(bearer(f))));
+      // The one that began the fetch is refused. Any that joined it can't tell whether their key is new.
+      assert.equal(results.filter((r) => r.status === 'fulfilled').length, 1);
+      for (const r of results) {
+        if (r.status === 'fulfilled') assertRefused(r.value, 'unauthenticated');
+        else assert.ok(r.reason instanceof IssuerKeysUnavailableError);
+      }
       assert.equal(issuer.keyFetches, 2);
     } finally {
       await issuer.close();
@@ -410,7 +415,7 @@ describe('key rotation and the refetch limit', () => {
     t.mock.timers.enable({ apis: ['Date'], now: Date.now() });
     const issuer = await startSigningIssuer({ algorithm: 'ES256' });
     try {
-      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer] });
+      const check = createTokenCheck({ mode: 'test', audience: AUDIENCE, trustedIssuers: [issuer.trustedIssuer], now: () => Date.now() });
       const oldKey = issuer.currentKeyId;
       assertCaller(await check.authenticate(bearer(await issuer.issueToken(request({ expiresIn: 3600 })))));
       await issuer.rotateKey({ retire: true });
@@ -816,6 +821,8 @@ describe('settings', () => {
       { audience: AUDIENCE, trustedIssuers: [{ ...trusted(), claims: null }] },
       { audience: AUDIENCE, trustedIssuers: [{ ...trusted(), claims: () => ({}) }] },
       { audience: AUDIENCE, trustedIssuers: [trusted()], now: 5 },
+      { audience: AUDIENCE, trustedIssuers: [trusted()], elapsed: 5 },
+      { audience: AUDIENCE, trustedIssuers: [trusted()], elapsed: null },
       { audience: AUDIENCE, trustedIssuers: [trusted()], fetch: 'x' },
     ];
     for (const settings of bad) {

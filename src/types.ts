@@ -133,6 +133,13 @@ export interface TokenCheckSettings {
    */
   readonly now?: () => number;
   /**
+   * The elapsed time in milliseconds since any fixed moment, for
+   * tests. It never goes back. Default: `now` when that is given,
+   * which then mustn't go back either, or else a clock that setting
+   * the system clock doesn't change.
+   */
+  readonly elapsed?: () => number;
+  /**
    * Fetches the issuers' keys, for tests. Default: the global
    * `fetch`.
    */
@@ -250,6 +257,16 @@ export type AuthenticateResult = Authenticated | Refused;
  * more than 256 KiB, and on anything but a JWK Set. A token that is
  * refused whatever the keys are, for its issuer, its algorithm or a
  * missing `kid`, causes no fetch.
+ *
+ * The 30 seconds are elapsed time, which setting the system clock
+ * doesn't change. A key's age counts from when its fetch began, and
+ * is the elapsed time or the time the system clock shows, whichever
+ * is longer. So setting the clock back never makes a key last longer
+ * or causes a fetch, and time the machine spent suspended counts.
+ * Setting it forward can make keys too old early. Until the 30
+ * seconds allow another fetch, a call that needs them then throws
+ * `IssuerKeysUnavailableError`. A token's own times are judged by the
+ * system clock alone.
  *
  * Leaves to its callers: answering in each surface's own form,
  * reading no body before the check has passed, dropping the roles the

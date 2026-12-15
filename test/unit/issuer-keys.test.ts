@@ -1,5 +1,6 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { setImmediate } from 'node:timers/promises';
 import { exportJWK, generateKeyPair, type JWK } from 'jose';
 import { createIssuerKeys, IssuerKeysUnavailableError } from '../../src/issuer-keys.ts';
 
@@ -13,9 +14,11 @@ async function publicJwk(kid: string): Promise<JWK> {
 }
 
 /** A fake issuer endpoint and clock, so every fetch and every second is under the test's control. */
-function fakeIssuer(initial: JWK[]) {
+function fakeIssuer(initial: JWK[], options: { apart?: boolean } = {}) {
   const state = {
     clock: 1_000_000,
+    /** Elapsed time, used only when it is measured `apart` from the clock. */
+    elapsed: 5_000,
     fetches: 0,
     keys: initial,
     respond: undefined as undefined | (() => Response | Promise<Response>),
@@ -27,6 +30,7 @@ function fakeIssuer(initial: JWK[]) {
   }) as typeof fetch;
   const keys = createIssuerKeys(new URL('https://issuer.example.test/.well-known/jwks.json'), {
     now: () => state.clock,
+    ...(options.apart ? { elapsed: () => state.elapsed } : {}),
     fetch: fetchImpl,
   });
   const getKey = (kid: string) => keys.getKey({ alg: 'ES256', kid }, { payload: '', signature: '' });
@@ -129,17 +133,105 @@ describe('fetching an issuer’s keys', () => {
     await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
   });
 
-  it('takes keys fetched in the future as too old, when the clock has gone backwards', async () => {
-    const { state, getKey } = fakeIssuer([await publicJwk('k1')]);
-    await getKey('k1');
-    state.clock -= 1;
-    state.respond = () => new Response('down', { status: 500 });
-    await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
-    await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
-    assert.equal(state.fetches, 2, 'one fetch on the moved clock, then the cooldown holds');
-    state.respond = undefined;
-    state.clock += KEY_FETCH_COOLDOWN_MS;
-    await getKey('k1');
+  describe('when the system clock is set, with elapsed time measured apart from it', () => {
+    const HOUR_MS = 60 * 60_000;
+
+    it('set back an hour: the keys still work and nothing is fetched', async () => {
+      const { state, getKey } = fakeIssuer([await publicJwk('k1')], { apart: true });
+      await getKey('k1');
+      state.respond = () => new Response('down', { status: 500 });
+      state.elapsed += 10_000;
+      state.clock += 10_000 - HOUR_MS;
+      await getKey('k1');
+      assert.equal(state.fetches, 1);
+      // Nor does it lift the fetch limit for a key the set lacks.
+      await assert.rejects(getKey('k2'), IssuerKeysUnavailableError);
+      assert.equal(state.fetches, 1);
+    });
+
+    it('set back 8 minutes: keys 9 minutes old still stop at 10 minutes of elapsed time', async () => {
+      const { state, getKey } = fakeIssuer([await publicJwk('k1')], { apart: true });
+      await getKey('k1');
+      state.respond = () => new Response('down', { status: 500 });
+      state.elapsed += 9 * 60_000;
+      state.clock += 1 * 60_000;
+      await getKey('k1');
+      state.elapsed += 60_000 - 1;
+      state.clock += 60_000 - 1;
+      await getKey('k1');
+      state.elapsed += 1;
+      state.clock += 1;
+      await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
+    });
+
+    it('moved on 2 hours while elapsed time stood still, as when a machine is suspended: the keys are not used', async () => {
+      const { state, getKey } = fakeIssuer([await publicJwk('k1')], { apart: true });
+      await getKey('k1');
+      state.respond = () => new Response('down', { status: 500 });
+      state.clock += 2 * HOUR_MS;
+      await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
+    });
+
+    it('set forward an hour just after a fetch: unavailable without a fetch until the 30 seconds are up', async () => {
+      const { state, getKey } = fakeIssuer([await publicJwk('k1')], { apart: true });
+      await getKey('k1');
+      state.elapsed += 10_000;
+      state.clock += 10_000 + HOUR_MS;
+      await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
+      state.elapsed += 20_000 - 1;
+      state.clock += 20_000 - 1;
+      await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
+      assert.equal(state.fetches, 1);
+      state.elapsed += 1;
+      state.clock += 1;
+      await getKey('k1');
+      assert.equal(state.fetches, 2);
+    });
+  });
+
+  describe('a fetch that several calls share', () => {
+    /** Holds each answer, written when the request comes, until it is let go. */
+    function heldAnswers(state: ReturnType<typeof fakeIssuer>['state']) {
+      let resolve = () => {};
+      const promise = new Promise<void>((done) => (resolve = done));
+      state.respond = async () => {
+        const answer = JSON.stringify({ keys: state.keys });
+        await promise;
+        return new Response(answer, { status: 200 });
+      };
+      return resolve;
+    }
+
+    it('on first use, is too early to call a key unknown for the calls that joined it', async () => {
+      const { state, getKey } = fakeIssuer([await publicJwk('k1')]);
+      const letGo = heldAnswers(state);
+      const known = getKey('k1');
+      state.keys = [...state.keys, await publicJwk('k2')]; // published after the issuer wrote its answer
+      const joined = [getKey('k2'), getKey('k2')].map((call) => assert.rejects(call, IssuerKeysUnavailableError));
+      const joinedKnown = getKey('k1');
+      letGo();
+      await Promise.all([known, joinedKnown, ...joined]);
+      assert.equal(state.fetches, 1, 'joining causes no further fetch');
+      state.respond = undefined;
+      state.clock += KEY_FETCH_COOLDOWN_MS;
+      await getKey('k2');
+    });
+
+    it('for a key the set lacks, refuses it only for the call that began the fetch', async () => {
+      const { state, getKey } = fakeIssuer([await publicJwk('k1')]);
+      await getKey('k1');
+      state.clock += KEY_FETCH_COOLDOWN_MS;
+      const letGo = heldAnswers(state);
+      const began = assert.rejects(getKey('made-up'), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
+      await setImmediate(); // until that fetch is running
+      assert.equal(state.fetches, 2);
+      state.keys = [...state.keys, await publicJwk('k2')];
+      const joined = assert.rejects(getKey('k2'), IssuerKeysUnavailableError);
+      await setImmediate();
+      letGo();
+      await Promise.all([began, joined]);
+      assert.equal(state.fetches, 2);
+    });
   });
 
   it('does not fetch again for a published key ID that the token uses with another algorithm', async () => {
