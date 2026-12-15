@@ -80,15 +80,17 @@ stack, at most once every 30 seconds across the process; the next line's
 `suppressed` count says how many were left out. `logger` is anything with
 `error(message, details?)` and `warn(message, details?)`.
 
-No token is ever logged: anything in the form of a signed JWT, and whatever
-follows `Bearer`, is replaced by `[token]` in all the text in the line,
-`context` and the names of its fields included. Text joined to a token by
-letters, digits, `_`, `-` or dots goes with it. Of `context`, strings,
-numbers, bigints, booleans, `null`, `undefined`, arrays and plain objects
-are logged, at most five levels deep, and an error by its name, message,
-stack and causes. Anything else, such as a `Headers` or a `URL`, is logged
-only as its `typeof`. Other secrets, such as a cookie, aren't recognised:
-keep them out of `context`.
+No token is ever logged: anything in the form of a signed JWT, and the
+value after the word `Bearer`, is replaced by `[token]` in all the text in
+the line, `context` and the names of its fields included. Text joined to a
+JWT by letters, digits, `_`, `-` or dots goes with it. White space, quotes,
+`:`, `=`, `+` and percent-encoded characters may stand between `Bearer` and
+its value, and the value ends at white space, a quote or a comma. Of
+`context`, strings, numbers, bigints, booleans, `null`, `undefined`, arrays
+and plain objects are logged, at most five levels deep, and an error by its
+name, message, stack and causes. Anything else, such as a `Headers` or a
+`URL`, is logged only as its `typeof`. Other secrets, such as a cookie,
+aren't recognised: keep them out of `context`.
 
 ## Exports
 
@@ -226,7 +228,8 @@ held in a `Map`, never a plain object.
   runs a little behind. `nbf`, if present, must not be in the future.
   There is no other clock tolerance. These times are judged by the system
   clock once the keys are there, so a token that expires while its issuer's
-  keys are being fetched is refused.
+  keys are being fetched is refused. A token whose `nbf` passes while the
+  keys are being fetched may still be refused; the next try works.
 - Verification uses [jose](https://github.com/panva/jose) 6.2.19 or a later 6.x (a caret range, so fixes arrive with `npm update`)
   (`jwtVerify`, `createLocalJWKSet`).
 

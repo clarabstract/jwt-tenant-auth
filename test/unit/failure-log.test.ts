@@ -160,6 +160,44 @@ describe('keeping tokens out of the log', () => {
     });
   }
 
+  /** What `text` becomes in the log. */
+  async function logged(text: string): Promise<unknown> {
+    const logger = memoryLogger();
+    await failWith(logger, new Error('broken'), { text });
+    return logger.entries[0]!.details!['text'];
+  }
+
+  for (const between of [' ', '   ', '\t', '\n', '\r\n', ':', ': ', '=', '+', '%20', '%09', ' "', " '", ' \\"', '":"']) {
+    it(`takes out the value after Bearer and ${JSON.stringify(between)}`, async () => {
+      for (const value of ['SECRETopaque', 'SECRET.a_b~c+d/e-f==']) {
+        for (const bearer of ['Bearer', 'bearer', 'BEARER']) {
+          for (const before of ['', '"', '%22', '%3D', '_', 'Authorization: ']) {
+            assert.equal(await logged(before + bearer + between + value), `${before}${bearer} [token]`);
+          }
+        }
+      }
+    });
+  }
+
+  it('takes out each of several bearer values, and ends a value at a comma', async () => {
+    assert.equal(await logged('Bearer aaa, Bearer bbb'), 'Bearer [token], Bearer [token]');
+    assert.equal(await logged('Bearer "a,b"'), 'Bearer [token],b"');
+  });
+
+  it("logs a failure whose error's message isn't text by the message's type", async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: clock });
+    for (const message of [undefined, 42, Symbol('odd'), Object.create(null) as object]) {
+      for (const error of [new Error('broken'), unavailableNow()]) {
+        Object.defineProperty(error, 'message', { value: message });
+        const logger = memoryLogger();
+        t.mock.timers.setTime((clock += 1e9)); // so the warn limit never hides a line
+        assert.deepEqual(await callerOrRefusal(() => Promise.reject(error), logger), { ok: false, outcome: 'internal' });
+        assert.equal(logger.entries.length, 1);
+        assert.equal((logger.entries[0]!.details!['error'] as { message: string }).message, typeof message);
+      }
+    }
+  });
+
   it('leaves ordinary text and addresses alone', async () => {
     const texts = [
       'https://eyes.example.test/.well-known/jwks.json',
@@ -167,6 +205,11 @@ describe('keeping tokens out of the log', () => {
       'https://example.eu.auth0.com/',
       'node_modules/jose/dist/webapi/jwt/verify.js',
       '10.20.30.40',
+      'BearerTokenError: x',
+      'node_modules/express-bearer-token/lib/index.js:3:4',
+      'src/bearer.ts:12:3',
+      '{"scheme":"Bearer","n":1}',
+      'basic, bearer, or none',
     ];
     for (const text of [...texts, `GET ${texts[0]} failed`]) {
       const logger = memoryLogger();
