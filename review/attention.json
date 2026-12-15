@@ -3,7 +3,7 @@
   "reviewer": "clara",
   "skill": "spec-component",
   "scope": "jwt-tenant-auth",
-  "rated": "2026-12-14",
+  "rated": "2026-12-15",
   "items": {
     "TENANT_HEADER": {
       "factors": {
@@ -63,11 +63,11 @@
         "decided": {
           "value": "partly",
           "origin": "specialist",
-          "why": "The specialist decided the scope claim only; claim shapes, omission rules and the token length limit are the agent's"
+          "why": "The specialist decided only the scope claim; the record holds no told entry for the claims budget or the always-written tenants claim"
         },
         "uncertainty": {
-          "value": "medium",
-          "why": "The type requires claims the prose says may be left out, and the writer gets no limit it can check or rule for users over it"
+          "value": "low",
+          "why": "The type and prose now agree, and the budget gives the writer a checkable limit and a rule for users over it"
         },
         "impact": {
           "value": "high",
@@ -75,20 +75,20 @@
         },
         "leverage": {
           "value": "high",
-          "why": "What happens to a user whose memberships don't fit, and the stub/reader split, are functionality and architecture"
+          "why": "What a user whose memberships do not fit gets is functionality, always the reviewer's"
         }
       },
       "specialist": null,
       "level": "review",
       "route": "reviewer",
-      "step": 3
+      "step": 4
     },
     "createTokenCheck": {
       "factors": {
         "decided": {
           "value": "partly",
           "origin": "specialist",
-          "why": "Settings validation decided by the specialist; the agent added lazy key fetching and the note on what TokenCheck does"
+          "why": "Settings validation and the elapsed test hook decided by the specialist; the agent added lazy key fetching"
         },
         "uncertainty": {
           "value": "low",
@@ -113,11 +113,11 @@
         "decided": {
           "value": "partly",
           "origin": "specialist",
-          "why": "Validity, key timing and malformed claims decided by the specialist; tenant picking, outcomes and the caller split are the agent's"
+          "why": "Validity, key timing and clock handling decided by the specialist; tenant picking, outcomes and the split with callers are the agent's"
         },
         "uncertainty": {
           "value": "medium",
-          "why": "Dropping undeclared roles is left to each surface, and mode plus the success tenant list have no requester"
+          "why": "Dropping undeclared roles is left to each surface, and settings listing the declared roles is an alternative nobody mentioned"
         },
         "impact": {
           "value": "high",
@@ -161,13 +161,13 @@
     "callerOrRefusal": {
       "factors": {
         "decided": {
-          "value": "no",
-          "origin": "own",
-          "why": "No decision recorded"
+          "value": "partly",
+          "origin": "specialist",
+          "why": "The specialist decided taking tokens out of logs; log levels, the 30 s warn throttle and the internal outcome are the agent's"
         },
         "uncertainty": {
           "value": "low",
-          "why": "Follows the component's owns list; the 30 s process-wide throttle is unsourced but low-stakes"
+          "why": "The rest follows the component's owns list; the process-wide throttle is unsourced but low-stakes"
         },
         "impact": {
           "value": "low",

@@ -24,16 +24,18 @@ createTokenCheck:
   specialist: security
   decision: >-
     settings are checked when it runs, types included, and a missing
-    or empty audience or a namespace on Auth0's own domains throws
+    or empty audience or a namespace on Auth0's own domains throws; an
+    optional elapsed test hook sits beside now
   why: >-
     the JWT library skips the audience check when none is given, which
-    would accept tokens meant for other services
+    would accept tokens meant for other services; the rule for keys'
+    age can't be tested through now alone
   checked:
     - spec/api.d.ts
     - src/token-check.ts:94
     - src/claims.ts:44-68
     - framework-runtime:requirements.auth.valid-token
-  date: 2026-12-14
+  date: 2026-12-15
 TokenCheck:
   origin: specialist
   specialist: security
@@ -41,17 +43,20 @@ TokenCheck:
     any malformed tenant key means no tenant; keys refresh at 5 and
     drop at 10 minutes; exp at most 24 h 5 min ahead and after iat;
     asymmetric algorithms only; one key fetch per 30 s; other badly
-    shaped claims give less access, never unauthenticated
+    shaped claims give less access, never unauthenticated; a key's age
+    is the longer of elapsed and system clock time, the 30 s elapsed
   why: >-
     a writer's fault must not pick the tenant, a leaked key must stop
-    working soon, and an old token must not bring back old roles
+    working soon whatever happens to the clock, and an old token must
+    not bring back old roles
   checked:
     - spec/api.d.ts
     - src/claims.ts:113-131
     - src/issuer-keys.ts:6-8
+    - src/token-check.ts
     - framework-runtime:requirements.auth.valid-token
     - framework-runtime:requirements.auth.caller-from-token
-  date: 2026-12-14
+  date: 2026-12-15
 IssuerKeysUnavailableError:
   origin: specialist
   specialist: security
@@ -64,7 +69,21 @@ IssuerKeysUnavailableError:
     - framework-runtime:requirements.auth.valid-token
   date: 2026-12-14
 callerOrRefusal:
-  origin: own
+  origin: specialist
+  specialist: security
+  decision: >-
+    tokens are taken out of everything logged, context and field names
+    included; objects that can't be cleaned are logged by type only,
+    and other secrets are the caller's to keep out
+  why: >-
+    a logged token works for whoever reads the log until it expires,
+    and one place can prevent that for every surface
+  checked:
+    - spec/api.d.ts
+    - src/failure-log.ts
+    - src/caller-or-refusal.ts
+    - README.md
+  date: 2026-12-15
 startLocalIssuer:
   origin: specialist
   specialist: security

@@ -167,6 +167,13 @@ export interface TokenCheckSettings {
    */
   readonly now?: () => number;
   /**
+   * The elapsed time in milliseconds since any fixed moment, for
+   * tests. It never goes back. Default: `now` when that is given,
+   * which then mustn't go back either, or else a clock that setting
+   * the system clock doesn't change.
+   */
+  readonly elapsed?: () => number;
+  /**
    * Fetches the issuers' keys, for tests. Default: the global
    * `fetch`.
    */
@@ -307,6 +314,16 @@ export type AuthenticateResult = Authenticated | Refused;
  * refused whatever the keys are, for its issuer, its algorithm or a
  * missing `kid`, causes no fetch.
  *
+ * The 30 seconds are elapsed time, which setting the system clock
+ * doesn't change. A key's age counts from when its fetch began, and
+ * is the elapsed time or the time the system clock shows, whichever
+ * is longer. So setting the clock back never makes a key last longer
+ * or causes a fetch, and time the machine spent suspended counts.
+ * Setting it forward can make keys too old early. Until the 30
+ * seconds allow another fetch, a call that needs them then throws
+ * `IssuerKeysUnavailableError`. A token's own times are judged by the
+ * system clock alone.
+ *
  * Leaves to its callers: answering in each surface's own form,
  * reading no body before the check has passed, dropping the roles the
  * schema doesn't declare, and checking that the caller has the scope
@@ -402,8 +419,16 @@ export interface CheckFailed {
  * `IssuerKeysUnavailableError`, which anyone can cause with a forged
  * token. That one is logged at `warn`, at most once every 30 seconds
  * in the process, and each such line's details have a `suppressed`
- * count of the ones left out since the line before. No token is ever
- * logged.
+ * count of the ones left out since the line before.
+ * No token is ever logged: anything in the form of a signed JWT, and
+ * whatever follows `Bearer`, is taken out of all the text in the
+ * line, `context` and the names of its fields included. In `context`,
+ * strings, numbers, bigints, booleans, `null`, `undefined`, arrays
+ * and plain objects are logged, at most five levels deep, and an
+ * error by its name, message, stack and causes. Anything else, such
+ * as a `Headers` or a `URL`, is logged only as its `typeof`. Other
+ * secrets, such as a cookie, aren't recognised: keep them out of
+ * `context`.
  *
  * @spec(partly: "framework-runtime:requirements.auth.valid-token")
  */
@@ -473,8 +498,10 @@ export interface LocalIssuer {
  * keys may accept its tokens for up to 10 minutes after it closes or
  * restarts, and no longer. The environment is never read.
  *
- * Imported from `jwt-tenant-auth/local-issuer`. Everything else is
- * imported from `jwt-tenant-auth`, which never loads this.
+ * Imported from `jwt-tenant-auth/local-issuer`, and so are
+ * `LocalIssuer`, `LocalIssuerOptions` and `LocalTokenRequest`.
+ * Everything else is imported from `jwt-tenant-auth`, which never
+ * loads this.
  *
  * @throws {Error} (by rejecting) When `mode` isn't exactly
  * `development` or `test`, or the port can't be listened on.
