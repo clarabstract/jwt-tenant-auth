@@ -1,13 +1,11 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { exportJWK, generateKeyPair, type JWK } from 'jose';
-import {
-  createIssuerKeys,
-  IssuerKeysUnavailableError,
-  KEY_FETCH_COOLDOWN_MS,
-  KEYS_DROPPED_AFTER_MS,
-  KEYS_REFRESH_AFTER_MS,
-} from '../../src/issuer-keys.ts';
+import { createIssuerKeys, IssuerKeysUnavailableError } from '../../src/issuer-keys.ts';
+
+const KEY_FETCH_COOLDOWN_MS = 30_000;
+const KEYS_REFRESH_AFTER_MS = 5 * 60_000;
+const KEYS_DROPPED_AFTER_MS = 10 * 60_000;
 
 async function publicJwk(kid: string): Promise<JWK> {
   const { publicKey } = await generateKeyPair('ES256', { extractable: true });
@@ -32,7 +30,7 @@ function fakeIssuer(initial: JWK[]) {
     fetch: fetchImpl,
   });
   const getKey = (kid: string) => keys.getKey({ alg: 'ES256', kid }, { payload: '', signature: '' });
-  return { state, getKey };
+  return { state, keys, getKey };
 }
 
 describe('fetching an issuer’s keys', () => {
@@ -81,10 +79,13 @@ describe('fetching an issuer’s keys', () => {
     assert.equal(state.fetches, 2);
   });
 
-  it('refreshes keys after the refresh age, and keeps the old ones if that fails', async () => {
+  it('refreshes keys at 5 minutes old, and keeps the old ones if that fails', async () => {
     const { state, getKey } = fakeIssuer([await publicJwk('k1')]);
     await getKey('k1');
-    state.clock += KEYS_REFRESH_AFTER_MS;
+    state.clock += KEYS_REFRESH_AFTER_MS - 1;
+    await getKey('k1');
+    assert.equal(state.fetches, 1);
+    state.clock += 1;
     state.respond = () => new Response('down', { status: 500 });
     await getKey('k1');
     assert.equal(state.fetches, 2);
@@ -93,12 +94,81 @@ describe('fetching an issuer’s keys', () => {
     assert.equal(state.fetches, 2);
   });
 
-  it('drops keys that could not be refreshed for too long', async () => {
+  it('never uses keys from 10 minutes old, whether a fetch fails or is not allowed yet', async () => {
     const { state, getKey } = fakeIssuer([await publicJwk('k1')]);
     await getKey('k1');
     state.respond = () => new Response('down', { status: 500 });
-    state.clock += KEYS_DROPPED_AFTER_MS;
+    state.clock += KEYS_DROPPED_AFTER_MS - 1;
+    await getKey('k1');
+    assert.equal(state.fetches, 2);
+    state.clock += 1;
+    // Inside the cooldown of the failed fetch a millisecond ago: no fetch, and still not used.
     await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
+    assert.equal(state.fetches, 2);
+    state.clock += KEY_FETCH_COOLDOWN_MS;
+    await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
+    assert.equal(state.fetches, 3);
+    state.respond = undefined;
+    state.clock += KEY_FETCH_COOLDOWN_MS;
+    await getKey('k1');
+  });
+
+  it("counts the keys' age from when the fetch began, not from when it ended", async () => {
+    const { state, getKey } = fakeIssuer([await publicJwk('k1')]);
+    const startedAt = state.clock;
+    state.respond = () => {
+      const response = new Response(JSON.stringify({ keys: state.keys }), { status: 200 });
+      state.clock += 4_000; // the answer takes 4 s to arrive
+      return response;
+    };
+    await getKey('k1');
+    state.respond = () => new Response('down', { status: 500 });
+    state.clock = startedAt + KEYS_DROPPED_AFTER_MS - 1;
+    await getKey('k1');
+    state.clock = startedAt + KEYS_DROPPED_AFTER_MS;
+    await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
+  });
+
+  it('takes keys fetched in the future as too old, when the clock has gone backwards', async () => {
+    const { state, getKey } = fakeIssuer([await publicJwk('k1')]);
+    await getKey('k1');
+    state.clock -= 1;
+    state.respond = () => new Response('down', { status: 500 });
+    await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
+    await assert.rejects(getKey('k1'), IssuerKeysUnavailableError);
+    assert.equal(state.fetches, 2, 'one fetch on the moved clock, then the cooldown holds');
+    state.respond = undefined;
+    state.clock += KEY_FETCH_COOLDOWN_MS;
+    await getKey('k1');
+  });
+
+  it('does not fetch again for a published key ID that the token uses with another algorithm', async () => {
+    const { state, getKey, keys } = fakeIssuer([await publicJwk('k1')]);
+    await getKey('k1');
+    const asRsa = () => keys.getKey({ alg: 'RS256', kid: 'k1' }, { payload: '', signature: '' });
+    // Inside the cooldown it isn't "maybe new", and after it there is nothing to fetch.
+    await assert.rejects(asRsa(), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
+    state.clock += KEY_FETCH_COOLDOWN_MS;
+    await assert.rejects(asRsa(), { code: 'ERR_JWKS_NO_MATCHING_KEY' });
+    assert.equal(state.fetches, 1);
+  });
+
+  it('gives up on a fetch after 5 seconds', { timeout: 20_000 }, async () => {
+    const keys = createIssuerKeys(new URL('https://issuer.example.test/jwks'), {
+      fetch: ((_url: string, init: RequestInit) =>
+        new Promise((_resolve, reject) => {
+          // Keeps the process alive as a socket would: AbortSignal.timeout doesn't.
+          const alive = setInterval(() => {}, 1_000);
+          init.signal!.addEventListener('abort', () => {
+            clearInterval(alive);
+            reject(init.signal!.reason as Error);
+          });
+        })) as unknown as typeof fetch,
+    });
+    const began = performance.now();
+    await assert.rejects(keys.getKey({ alg: 'ES256', kid: 'k1' }, { payload: '', signature: '' }), IssuerKeysUnavailableError);
+    const took = performance.now() - began;
+    assert.ok(took > 4_500 && took < 7_000, `took ${took} ms`);
   });
 
   it('throws IssuerKeysUnavailableError, not no-matching-key, for an unknown key while the issuer is down', async () => {

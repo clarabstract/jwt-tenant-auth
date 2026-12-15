@@ -1,17 +1,9 @@
 import { decodeJwt, decodeProtectedHeader, errors, jwtVerify, type JWTPayload, type JWTVerifyOptions } from 'jose';
-import { claimsMapperFor, validateClaims, type TokenIdentity } from './claims.ts';
+import { claimsReaderFor, type ClaimsReader, type TokenIdentity } from './claims.ts';
 import { normalizeRequestedId } from './ids.ts';
 import { createIssuerKeys, IssuerKeysUnavailableError, type IssuerKeys } from './issuer-keys.ts';
-import { isLoopbackHost, runModeOf } from './mode.ts';
-import type {
-  AuthenticateResult,
-  Caller,
-  ClaimsMapper,
-  RequestHeaders,
-  RunMode,
-  TokenCheck,
-  TokenCheckSettings,
-} from './types.ts';
+import { isLoopbackHost, runModeOf, type RunMode } from './mode.ts';
+import type { AuthenticateResult, Caller, Refused, RequestHeaders, TokenCheck, TokenCheckSettings } from './types.ts';
 
 /**
  * Signature algorithms a token may use: asymmetric only. RS256 and PS256
@@ -19,24 +11,21 @@ import type {
  * providers. `none` and every HMAC algorithm are refused before any key is
  * looked at.
  */
-export const ALLOWED_ALGORITHMS: readonly string[] = Object.freeze(['RS256', 'PS256', 'ES256', 'EdDSA', 'Ed25519']);
-
-/** The one header a request names its tenant with, on every surface. */
-export const TENANT_HEADER = 'Tenant-Id';
-/** @deprecated The tenant header is no longer configurable; use `TENANT_HEADER`. Same value. */
-export const DEFAULT_TENANT_HEADER = TENANT_HEADER;
-
-/** A token whose `exp` is further ahead than this (plus `EXPIRY_CLOCK_TOLERANCE_S`) is not valid. */
-export const MAX_EXPIRY_AHEAD_S = 24 * 60 * 60;
+const ALLOWED_ALGORITHMS: readonly string[] = ['RS256', 'PS256', 'ES256', 'EdDSA', 'Ed25519'];
 
 /**
- * Slack added to `MAX_EXPIRY_AHEAD_S` only. An issuer that sets a token's
- * lifetime to exactly the maximum (Auth0's default is 24 hours) puts `exp` a
- * little further ahead than the maximum on any service whose clock runs
- * behind the issuer's, and a fresh token would be refused. Five minutes
- * covers ordinary clock drift and widens the cap by well under 1%.
+ * The header a request names its tenant in, on every surface. Header
+ * names are case-insensitive.
  */
-export const EXPIRY_CLOCK_TOLERANCE_S = 5 * 60;
+export const TENANT_HEADER = 'Tenant-Id';
+
+/**
+ * The longest a token may have left, and the longest it may live from its
+ * `iat`: 24 hours, and 5 minutes for clocks that disagree. An issuer that
+ * gives its tokens exactly 24 hours (Auth0's default) puts `exp` a little
+ * further ahead than that on any service whose clock runs behind its own.
+ */
+const MAX_LIFETIME_S = 24 * 60 * 60 + 5 * 60;
 
 // Well above any real access token, well below Node's header limit.
 const MAX_TOKEN_LENGTH = 8192;
@@ -55,35 +44,27 @@ const MESSAGES = {
   chooseTenant: 'The token lists several tenants and marks none as the default; name one in the Tenant-Id header.',
 } as const;
 
-/**
- * A custom claims mapper threw. This is a fault in the service's own code,
- * not in the token, so it is thrown, never reported as an unauthenticated
- * caller. The message is fixed and no cause is attached, so nothing from
- * the token or its payload can reach a log through it.
- */
-export class ClaimsMapperError extends Error {
-  override name = 'ClaimsMapperError';
-  constructor() {
-    super('The claims mapper for a trusted issuer threw an error.');
-  }
-}
-
 interface IssuerEntry {
   issuer: string;
   keys: IssuerKeys;
-  mapClaims: ClaimsMapper;
+  readClaims: ClaimsReader;
 }
 
-type Refusal = Extract<AuthenticateResult, { ok: false }>;
-
-function refuse(outcome: Refusal['outcome'], message: string): Refusal {
+function refuse(outcome: Refused['outcome'], message: string): Refused {
   return { ok: false, outcome, message };
 }
 
 /**
- * Sets up the token check for one service. Throws on settings that can't
- * work; after that, `authenticate` rejects only for the service's own
- * faults (an issuer's keys can't be fetched), never for a bad token.
+ * Sets up the token check for one service. Fetches nothing: an
+ * issuer's keys are first fetched for the first token that names the
+ * issuer.
+ *
+ * @throws {TypeError} When the settings break a rule that
+ * `TokenCheckSettings`, `TrustedIssuer` or `Auth0ClaimsMapping`
+ * gives, such as no audience, no issuer, an http issuer in production
+ * mode, keys on another origin than the issuer's, or a namespace of
+ * Auth0's own. They are checked when this runs, types included,
+ * because they may come from JSON.
  */
 export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
   const { audience, trustedIssuers } = settings ?? ({} as TokenCheckSettings);
@@ -92,9 +73,6 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
   const fetchImpl = settings?.fetch;
 
   if (typeof audience !== 'string' || audience === '') throw new TypeError('settings.audience must be a non-empty string');
-  if (settings && 'tenantHeader' in settings && (settings as { tenantHeader?: unknown }).tenantHeader !== undefined) {
-    throw new TypeError(`settings.tenantHeader is no longer supported: the tenant is named only in the ${TENANT_HEADER} header`);
-  }
   if (typeof now !== 'function') throw new TypeError('settings.now must be a function');
   if (fetchImpl !== undefined && typeof fetchImpl !== 'function') throw new TypeError('settings.fetch must be a function');
   if (!Array.isArray(trustedIssuers) || trustedIssuers.length === 0) {
@@ -110,11 +88,11 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     issuers.set(issuer, {
       issuer,
       keys: createIssuerKeys(parseKeysUrl(trusted.keysUrl, issuer, mode), { now, ...(fetchImpl ? { fetch: fetchImpl } : {}) }),
-      mapClaims: claimsMapperFor(trusted.claims),
+      readClaims: claimsReaderFor(trusted.claims),
     });
   }
 
-  async function verify(headers: RequestHeaders): Promise<TokenIdentity | Refusal> {
+  async function verify(headers: RequestHeaders): Promise<TokenIdentity | Refused> {
     // Only the Authorization header carries a token: never a cookie or the query string.
     const token = bearerToken(headers.get('authorization'));
     if (!token) return refuse('unauthenticated', MESSAGES.noToken);
@@ -141,7 +119,7 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
       algorithms: [...ALLOWED_ALGORITHMS],
       issuer: entry.issuer,
       audience,
-      requiredClaims: ['exp'],
+      requiredClaims: ['exp', 'iat'],
       currentDate: new Date(nowMs),
       clockTolerance: 0,
     };
@@ -157,28 +135,26 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     } catch (error) {
       if (error instanceof IssuerKeysUnavailableError) throw error;
       if (error instanceof errors.JWTExpired) return refuse('unauthenticated', MESSAGES.expiredToken);
-      if (error instanceof errors.JOSEError) return refuse('unauthenticated', MESSAGES.invalidToken);
-      throw error;
+      // Anything else means no key of the issuer's verifies it: a JOSE error,
+      // or the plain TypeError jose throws for a key it won't use, such as an
+      // RSA key under 2048 bits.
+      return refuse('unauthenticated', MESSAGES.invalidToken);
     }
-    // jose has checked that exp is a number in the future.
-    if ((payload.exp as number) > Math.floor(nowMs / 1000) + MAX_EXPIRY_AHEAD_S + EXPIRY_CLOCK_TOLERANCE_S) {
+    // jose has checked that exp and iat are numbers, and exp and nbf against
+    // the clock in whole seconds. exp is checked again here to the
+    // millisecond. Written so that a NaN refuses.
+    const { exp, iat } = payload as { exp: number; iat: number };
+    if (exp * 1000 <= nowMs) return refuse('unauthenticated', MESSAGES.expiredToken);
+    if (!(exp * 1000 - nowMs <= MAX_LIFETIME_S * 1000 && exp - iat <= MAX_LIFETIME_S)) {
       return refuse('unauthenticated', MESSAGES.invalidToken);
     }
 
-    let mapped: ReturnType<ClaimsMapper>;
-    try {
-      mapped = entry.mapClaims(payload);
-    } catch {
-      throw new ClaimsMapperError();
-    }
-    const checked = validateClaims(mapped);
-    switch (checked.kind) {
+    const read = entry.readClaims(payload);
+    switch (read.kind) {
       case 'ok':
-        return checked.identity;
+        return read.identity;
       case 'noUser':
         return refuse('unauthenticated', MESSAGES.noUser);
-      case 'malformed':
-        return refuse('unauthenticated', MESSAGES.invalidToken);
       case 'noTenant':
         return refuse('notAllowed', MESSAGES.noTenants);
       case 'strayDefault':
@@ -190,11 +166,7 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     const roles = identity.tenants.get(tenantId);
     if (!roles) return refuse('notAllowed', MESSAGES.tenantNotListed);
     const caller: Caller = Object.freeze({ userId: identity.userId, tenantId, roles, scopes: identity.scopes });
-    return { ok: true, caller, tenants: tenantsOf(identity) };
-  }
-
-  function tenantsOf(identity: TokenIdentity): readonly string[] {
-    return Object.freeze([...identity.tenants.keys()]);
+    return { ok: true, caller };
   }
 
   /** The tenant the Tenant-Id header names: undefined if absent, null if malformed. */
@@ -213,7 +185,7 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     if (named !== undefined) return callerIn(identity, named);
     if (identity.defaultTenant !== undefined) return callerIn(identity, identity.defaultTenant);
     if (identity.tenants.size === 1) return callerIn(identity, identity.tenants.keys().next().value!);
-    return { ...refuse('badInput', MESSAGES.chooseTenant), tenants: tenantsOf(identity) };
+    return { ...refuse('badInput', MESSAGES.chooseTenant), tenants: Object.freeze([...identity.tenants.keys()]) };
   }
 
   async function authenticateInTenant(headers: RequestHeaders, tenantId: string): Promise<AuthenticateResult> {
@@ -231,7 +203,6 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     authenticate,
     authenticateInTenant,
     trustedIssuers: Object.freeze([...issuers.keys()]),
-    mode,
   });
 }
 
@@ -241,18 +212,18 @@ async function verifyWithAny(token: string, candidates: errors.JWKSMultipleMatch
     try {
       return (await jwtVerify(token, key, options)).payload;
     } catch (error) {
-      // A key that doesn't verify it is just not the one; so is a token that
-      // another key would reject for the same claims reasons.
-      if (!(error instanceof errors.JOSEError)) throw error;
-      if (!(error instanceof errors.JWSSignatureVerificationFailed)) failure = error;
+      // A key that doesn't verify it, or that jose won't use, is just not the
+      // one. Any other failure is about the token's claims: keep that one.
+      if (error instanceof errors.JOSEError && !(error instanceof errors.JWSSignatureVerificationFailed)) failure = error;
     }
   }
   throw failure;
 }
 
 function bearerToken(value: string | null | undefined): string | undefined {
-  if (typeof value !== 'string' || value.length > MAX_TOKEN_LENGTH + 16) return undefined;
-  return BEARER.exec(value)?.[1];
+  if (typeof value !== 'string') return undefined;
+  const token = BEARER.exec(value)?.[1];
+  return token !== undefined && token.length <= MAX_TOKEN_LENGTH ? token : undefined;
 }
 
 /**
@@ -268,12 +239,8 @@ function allowedTransport(url: URL, mode: RunMode): boolean {
 // the local development issuer, which is http on loopback, can be listed
 // only in development or test mode.
 function assertIssuerUrl(issuer: string, mode: RunMode): void {
-  let url: URL;
-  try {
-    url = new URL(issuer);
-  } catch {
-    throw new TypeError(`Trusted issuer ${JSON.stringify(issuer)} must be a URL`);
-  }
+  const url = URL.parse(issuer);
+  if (!url) throw new TypeError(`Trusted issuer ${JSON.stringify(issuer)} must be a URL`);
   if (!allowedTransport(url, mode)) {
     throw new TypeError(
       mode === 'production'
@@ -285,13 +252,8 @@ function assertIssuerUrl(issuer: string, mode: RunMode): void {
 
 function parseKeysUrl(value: unknown, issuer: string, mode: RunMode): URL {
   const issuerOrigin = new URL(issuer).origin;
-  let url: URL;
-  try {
-    url = new URL(String(value));
-  } catch {
-    throw new TypeError(`Trusted issuer ${issuer} needs a keysUrl that is a URL`);
-  }
-  if (typeof value !== 'string') throw new TypeError(`Trusted issuer ${issuer} needs a keysUrl that is a URL`);
+  const url = typeof value === 'string' ? URL.parse(value) : null;
+  if (!url) throw new TypeError(`Trusted issuer ${issuer} needs a keysUrl that is a URL`);
   if (!allowedTransport(url, mode)) {
     throw new TypeError(
       mode === 'production'

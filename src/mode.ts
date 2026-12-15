@@ -1,4 +1,4 @@
-import type { RunMode } from './types.ts';
+export type RunMode = 'development' | 'test' | 'production';
 
 /**
  * The mode a value names. Only the exact strings `development` and `test`

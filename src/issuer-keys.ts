@@ -1,21 +1,27 @@
 import { createLocalJWKSet, errors, type FlattenedJWSInput, type JWSHeaderParameters } from 'jose';
 
 /** At most one key fetch per issuer in this window, whatever the reason and whether it succeeded. */
-export const KEY_FETCH_COOLDOWN_MS = 30_000;
-/** Keys older than this are fetched again on next use. */
-export const KEYS_REFRESH_AFTER_MS = 10 * 60_000;
-/** If refreshing keeps failing, keys older than this are dropped and tokens can't be checked. */
-export const KEYS_DROPPED_AFTER_MS = 60 * 60_000;
+const KEY_FETCH_COOLDOWN_MS = 30_000;
+/** Keys this old are fetched again on next use. */
+const KEYS_REFRESH_AFTER_MS = 5 * 60_000;
+/**
+ * Keys this old are never used, whether or not the issuer can be reached, so
+ * a key the issuer withdraws stops working within this time.
+ */
+const KEYS_DROPPED_AFTER_MS = 10 * 60_000;
 const FETCH_TIMEOUT_MS = 5_000;
 const MAX_KEY_SET_BYTES = 256 * 1024;
 
 /**
- * The issuer's keys couldn't be fetched or read. This is the service's
- * problem (or the issuer's), not the token's, so it is thrown, never
- * reported as an unauthenticated caller.
+ * The service can't tell whether a token is good: its issuer's keys can't be
+ * fetched, or the key it names may be new. This is the service's problem (or
+ * the issuer's), not the token's, so it is thrown, never reported as an
+ * unauthenticated caller. The caller may retry and shouldn't log in again.
+ *
+ * The message names the issuer's key address and nothing from the token.
  */
 export class IssuerKeysUnavailableError extends Error {
-  override name = 'IssuerKeysUnavailableError';
+  override readonly name = 'IssuerKeysUnavailableError';
 }
 
 type LocalKeySet = ReturnType<typeof createLocalJWKSet>;
@@ -30,9 +36,17 @@ export interface IssuerKeys {
   getKey(header: JWSHeaderParameters, token: FlattenedJWSInput): Promise<VerifyKey>;
 }
 
+interface FetchedKeys {
+  find: LocalKeySet;
+  /** Every key ID in the set, usable for a token's algorithm or not. */
+  ids: ReadonlySet<unknown>;
+  /** When the fetch that gave them began. */
+  fetchedAt: number;
+}
+
 /**
  * One issuer's published signing keys, fetched lazily. Keys are fetched
- * when there are none yet, when they are older than the refresh age, or
+ * when there are none yet, when they have reached the refresh age, or
  * when a token names a key ID the set doesn't have; every one of those is
  * subject to the same cooldown, so a flood of tokens with made-up key IDs
  * costs the issuer one request per cooldown window.
@@ -41,13 +55,12 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
   const now = options.now ?? Date.now;
   const fetchImpl = options.fetch ?? fetch;
   const href = keysUrl.href;
-  let keys: LocalKeySet | undefined;
-  let fetchedAt = 0;
+  let latest: FetchedKeys | undefined;
   let attemptedAt: number | undefined;
   // Whether the last fetch attempt failed: the issuer is unreachable (or
   // serving junk) until a fetch works again.
   let lastAttemptFailed = false;
-  let pending: Promise<void> | undefined;
+  let pending: Promise<FetchedKeys> | undefined;
 
   function coolingDown(): boolean {
     if (attemptedAt === undefined) return false;
@@ -56,21 +69,21 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
     return elapsed >= 0 && elapsed < KEY_FETCH_COOLDOWN_MS;
   }
 
-  /** Fetches the keys unless cooling down; joins a fetch already running. Returns whether keys were (re)loaded. */
-  async function refetch(): Promise<boolean> {
+  /** Fetches the keys, or joins a fetch already running. Gives undefined, without fetching, while cooling down. */
+  async function refetch(): Promise<FetchedKeys | undefined> {
     if (!pending) {
-      if (coolingDown()) return false;
-      attemptedAt = now();
-      const current = load().finally(() => {
+      if (coolingDown()) return undefined;
+      const startedAt = now();
+      attemptedAt = startedAt;
+      const current = load(startedAt).finally(() => {
         if (pending === current) pending = undefined;
       });
       pending = current;
     }
-    await pending;
-    return true;
+    return pending;
   }
 
-  async function load(): Promise<void> {
+  async function load(startedAt: number): Promise<FetchedKeys> {
     let json: unknown;
     try {
       json = await fetchKeySet(href, fetchImpl);
@@ -79,56 +92,68 @@ export function createIssuerKeys(keysUrl: URL, options: IssuerKeysOptions = {}):
       throw new IssuerKeysUnavailableError(`Could not fetch the signing keys from ${href}`, { cause });
     }
     try {
-      keys = createLocalJWKSet(json as Parameters<typeof createLocalJWKSet>[0]);
+      const find = createLocalJWKSet(json as Parameters<typeof createLocalJWKSet>[0]);
+      // Their age counts from before the request: the issuer may withdraw a
+      // key any time after it has written its answer.
+      latest = { find, ids: new Set(find.jwks().keys.map((key) => key.kid)), fetchedAt: startedAt };
     } catch (cause) {
       lastAttemptFailed = true;
       throw new IssuerKeysUnavailableError(`The signing keys at ${href} are not a valid JWK Set`, { cause });
     }
     lastAttemptFailed = false;
-    fetchedAt = now();
+    return latest;
   }
 
-  function age(): number {
-    return now() - fetchedAt;
+  /**
+   * The last keys, if they are younger than `maxAge`. Keys from the future
+   * are never young enough: the clock went backwards, so their real age is
+   * unknown.
+   */
+  function keysYoungerThan(maxAge: number): FetchedKeys | undefined {
+    if (!latest) return undefined;
+    const age = now() - latest.fetchedAt;
+    return age >= 0 && age < maxAge ? latest : undefined;
   }
 
   async function getKey(header: JWSHeaderParameters, token: FlattenedJWSInput): Promise<VerifyKey> {
     // Whether this very call fetched the keys it looks in: a key missing
     // from keys fetched just now isn't "new", it is unknown.
     let fetchedByThisCall = false;
-    if (!keys || age() >= KEYS_REFRESH_AFTER_MS || age() < 0) {
+    let keys = keysYoungerThan(KEYS_REFRESH_AFTER_MS);
+    if (!keys) {
+      let failure: unknown;
       try {
-        fetchedByThisCall = await refetch();
+        fetchedByThisCall = (await refetch()) !== undefined;
       } catch (error) {
-        // A failed refresh keeps the last keys for a while, so a short
-        // outage at the issuer doesn't refuse every caller.
-        if (!keys || age() >= KEYS_DROPPED_AFTER_MS) throw error;
+        failure = error;
       }
+      // A failed refresh keeps the last keys for a while, so a short
+      // outage at the issuer doesn't refuse every caller.
+      keys = keysYoungerThan(KEYS_DROPPED_AFTER_MS);
       if (!keys) {
-        throw new IssuerKeysUnavailableError(`No signing keys from ${href} yet, and the last fetch was under ${KEY_FETCH_COOLDOWN_MS / 1000} s ago`);
-      }
-      if (age() >= KEYS_DROPPED_AFTER_MS) {
-        throw new IssuerKeysUnavailableError(`The signing keys from ${href} are too old and could not be refreshed`);
+        throw failure ?? new IssuerKeysUnavailableError(`There are no signing keys from ${href} recent enough to use, and the last fetch was under ${KEY_FETCH_COOLDOWN_MS / 1000} s ago`);
       }
     }
-    const known = keys;
     try {
-      return await known(header, token);
+      return await keys.find(header, token);
     } catch (error) {
       if (!(error instanceof errors.JWKSNoMatchingKey)) throw error;
-      if (fetchedByThisCall) throw error;
+      // The issuer may publish a key of that name, only not for this
+      // algorithm or use. Fetching again wouldn't make the token good.
+      if (fetchedByThisCall || keys.ids.has(header.kid)) throw error;
       // A key the set doesn't have: the issuer may have rotated keys. Where
       // the key can't be fetched, that is an internal error, not a bad token:
       // while the issuer can't be reached, and while the cooldown forbids
       // fetching again, since the key may be new.
       // A failed refetch throws IssuerKeysUnavailableError itself; inside the
       // cooldown, the last attempt says why the key couldn't be looked for.
-      if (!(await refetch())) throw lastAttemptFailed ? unavailable(error) : tooSoon(error);
-      return await keys(header, token);
+      const fresh = await refetch();
+      if (!fresh) throw lastAttemptFailed ? unreachable(error) : tooSoon(error);
+      return await fresh.find(header, token);
     }
   }
 
-  function unavailable(cause: unknown): IssuerKeysUnavailableError {
+  function unreachable(cause: unknown): IssuerKeysUnavailableError {
     return new IssuerKeysUnavailableError(`The key a token names is not among the last keys fetched from ${href}, and that issuer can't be reached`, { cause });
   }
 

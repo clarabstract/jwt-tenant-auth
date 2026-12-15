@@ -43,6 +43,12 @@ export async function fakeKeyServer(options: { issuer?: string; namespace?: stri
 
   const nowS = () => Math.floor(state.clock / 1000);
 
+  /** Signs the payload's JSON text as it is, with a stranger's key if `kid` isn't one of these. */
+  async function signText(payload: string, kid = state.currentKeyId): Promise<string> {
+    const signer = keys.get(kid)?.privateKey ?? (await generateKeyPair('ES256')).privateKey;
+    return new CompactSign(new TextEncoder().encode(payload)).setProtectedHeader({ alg: 'ES256', kid, typ: 'at+jwt' }).sign(signer);
+  }
+
   return {
     state,
     issuer,
@@ -76,12 +82,10 @@ export async function fakeKeyServer(options: { issuer?: string; namespace?: stri
       };
     },
     /** Signs a payload; a key `undefined` in the payload removes that claim. */
-    async sign(payload: Record<string, unknown>, kid = state.currentKeyId): Promise<string> {
-      const key = keys.get(kid);
-      const clean = Object.fromEntries(Object.entries(payload).filter(([, v]) => v !== undefined));
-      const signer = key ? key.privateKey : (await generateKeyPair('ES256')).privateKey;
-      return new CompactSign(new TextEncoder().encode(JSON.stringify(clean))).setProtectedHeader({ alg: 'ES256', kid, typ: 'at+jwt' }).sign(signer);
+    sign(payload: Record<string, unknown>, kid = state.currentKeyId): Promise<string> {
+      return signText(JSON.stringify(payload), kid);
     },
+    signText,
   };
 }
 

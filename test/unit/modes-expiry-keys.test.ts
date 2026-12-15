@@ -3,23 +3,19 @@
 // and when keys are fetched, kept and dropped.
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { generateKeyPairSync, sign, type KeyObject } from 'node:crypto';
 import { CompactSign, exportJWK, generateKeyPair } from 'jose';
-import {
-  createTokenCheck,
-  IssuerKeysUnavailableError,
-  KEY_FETCH_COOLDOWN_MS,
-  KEYS_DROPPED_AFTER_MS,
-  KEYS_REFRESH_AFTER_MS,
-  EXPIRY_CLOCK_TOLERANCE_S,
-  MAX_EXPIRY_AHEAD_S,
-  runModeOf,
-  type AuthenticateResult,
-  type TokenCheckSettings,
-} from '../../src/index.ts';
+import { createTokenCheck, IssuerKeysUnavailableError, type AuthenticateResult, type TokenCheckSettings } from '../../src/index.ts';
 import { fakeKeyServer, type FakeKeyServer } from '../support/fake-key-server.ts';
-import { bearer, wireId } from '../support/helpers.ts';
+import { base64url, bearer, wireId } from '../support/helpers.ts';
 
 const AUDIENCE = 'https://wishlist.example.test/mcp';
+const KEY_FETCH_COOLDOWN_MS = 30_000;
+const KEYS_REFRESH_AFTER_MS = 5 * 60_000;
+const KEYS_DROPPED_AFTER_MS = 10 * 60_000;
+const DAY_S = 86_400;
+/** 24 hours and 5 minutes. */
+const MAX_LIFETIME_S = DAY_S + 300;
 const user = wireId();
 const home = wireId();
 
@@ -37,19 +33,13 @@ function assertCaller(result: AuthenticateResult): void {
 }
 
 describe('run modes', () => {
-  it('is production unless the mode is exactly development or test', () => {
-    assert.equal(runModeOf('development'), 'development');
-    assert.equal(runModeOf('test'), 'test');
-    for (const value of [undefined, null, '', 'production', 'prod', 'Development', 'DEVELOPMENT', 'Test', 'dev', 'testing', 'test ', ' test', 'development\n', 1, {}, ['test']]) {
-      assert.equal(runModeOf(value), 'production', JSON.stringify(value));
-    }
-  });
-
   it('runs in production mode when told none, and accepts an https issuer there', async () => {
     const server = await fakeKeyServer();
-    const check = checkFor(server);
-    assert.equal(check.mode, 'production');
-    assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home)))));
+    assertCaller(await checkFor(server).authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home)))));
+  });
+
+  it('offers only its two checks and its issuers, and no mode', async () => {
+    assert.deepEqual(Object.keys(checkFor(await fakeKeyServer())).sort(), ['authenticate', 'authenticateInTenant', 'trustedIssuers']);
   });
 
   it('never reads NODE_ENV: development there still means production here', async () => {
@@ -59,7 +49,6 @@ describe('run modes', () => {
     try {
       const http = { issuer: 'http://127.0.0.1:9/', keysUrl: 'http://127.0.0.1:9/jwks.json', claims: server.trustedIssuer.claims };
       assert.throws(() => createTokenCheck({ audience: AUDIENCE, trustedIssuers: [http] }), TypeError);
-      assert.equal(checkFor(server).mode, 'production');
     } finally {
       if (saved === undefined) delete process.env.NODE_ENV;
       else process.env.NODE_ENV = saved;
@@ -74,7 +63,7 @@ describe('run modes', () => {
   ] as const;
 
   it('refuses plain http in production, and in any mode not named exactly', () => {
-    for (const mode of [undefined, 'production', 'Development', 'TEST', 'dev', 'staging', 'test-e2e']) {
+    for (const mode of [undefined, null, '', 'production', 'prod', 'Development', 'DEVELOPMENT', 'TEST', 'Test', 'dev', 'testing', 'staging', 'test-e2e', 'test ', ' test', 'development\n', 1, {}, ['test']]) {
       for (const [issuer, keysUrl] of loopback) {
         assert.throws(() => createTokenCheck({ mode, audience: AUDIENCE, trustedIssuers: [{ issuer, keysUrl, claims }] } as never), TypeError, `${mode} ${keysUrl}`);
       }
@@ -111,30 +100,67 @@ describe('run modes', () => {
       assert.throws(() => createTokenCheck({ audience: AUDIENCE, trustedIssuers: [{ issuer, keysUrl: 'https://issuer.example.test/jwks.json', claims }] }), TypeError, issuer);
     }
   });
-
-  it('refuses the old tenantHeader setting rather than ignoring it', async () => {
-    const server = await fakeKeyServer();
-    assert.throws(() => checkFor(server, { tenantHeader: 'X-Tenant-Id' } as never), /tenantHeader/);
-  });
 });
 
 describe('the token lifetime', () => {
-  it('refuses a token with no expiry', async () => {
-    const server = await fakeKeyServer();
-    assertRefused(await checkFor(server).authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp: undefined })))), 'unauthenticated');
-  });
-
-  it('accepts an expiry a day ahead plus the clock tolerance and refuses one a second further', async () => {
+  it('refuses a token with no expiry, or no issue time', async () => {
     const server = await fakeKeyServer();
     const check = checkFor(server);
-    const exp = server.nowS() + MAX_EXPIRY_AHEAD_S + EXPIRY_CLOCK_TOLERANCE_S;
-    assert.equal(MAX_EXPIRY_AHEAD_S, 86_400);
-    assert.equal(EXPIRY_CLOCK_TOLERANCE_S, 300);
-    // an issuer's exact 24-hour token, seen by a service whose clock is behind by up to the tolerance
-    assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp: server.nowS() + MAX_EXPIRY_AHEAD_S })))));
-    assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp })))));
-    assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp: exp + 1 })))), 'unauthenticated');
-    assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { exp: exp + 365 * 86_400 })))), 'unauthenticated');
+    for (const missing of ['exp', 'iat']) {
+      assertRefused(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { [missing]: undefined })))), 'unauthenticated');
+    }
+  });
+
+  it('accepts an expiry 24 hours and 5 minutes ahead and refuses one a second further', async () => {
+    const server = await fakeKeyServer();
+    const check = checkFor(server);
+    // Issued by a clock that is ahead, so only the distance from now is at its limit.
+    const iat = server.nowS() + 300;
+    const at = async (ahead: number) => check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { iat, exp: server.nowS() + ahead }))));
+    assertCaller(await at(DAY_S));
+    assertCaller(await at(MAX_LIFETIME_S));
+    assertRefused(await at(MAX_LIFETIME_S + 1), 'unauthenticated');
+    assertRefused(await at(365 * DAY_S), 'unauthenticated');
+    assertRefused(await at(1e300), 'unauthenticated');
+  });
+
+  it('accepts a token that lives 24 hours and 5 minutes from its issue and refuses one that lives a second longer', async () => {
+    const server = await fakeKeyServer();
+    const check = checkFor(server);
+    const exp = server.nowS() + 60;
+    const living = async (lifetime: number) => check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home, { iat: exp - lifetime, exp }))));
+    assertCaller(await living(MAX_LIFETIME_S));
+    assertRefused(await living(MAX_LIFETIME_S + 1), 'unauthenticated');
+    assertRefused(await living(365 * DAY_S), 'unauthenticated');
+  });
+
+  it('refuses a long-lived token on its last day too', async () => {
+    const server = await fakeKeyServer();
+    const token = await server.sign(server.payload(AUDIENCE, user, home, { exp: server.nowS() + 30 * DAY_S }));
+    const check = checkFor(server);
+    for (const day of [0, 29, 29.9]) {
+      server.state.clock = Date.UTC(2026, 11, 1, 12, 0, 0) + day * DAY_S * 1000;
+      assertRefused(await check.authenticate(bearer(token)), 'unauthenticated');
+    }
+  });
+
+  it('refuses numbers too large for JSON to hold', async () => {
+    const server = await fakeKeyServer();
+    const check = checkFor(server);
+    for (const [exp, iat] of [['1e999', '0'], [String(server.nowS() + 60), '-1e999'], ['1e999', '1e999']]) {
+      const token = await server.signText(JSON.stringify(server.payload(AUDIENCE, user, home, { exp: 'EXP', iat: 'IAT' })).replace('"EXP"', exp!).replace('"IAT"', iat!));
+      assertRefused(await check.authenticate(bearer(token)), 'unauthenticated');
+    }
+  });
+
+  it('checks a fractional expiry to the millisecond', async () => {
+    const server = await fakeKeyServer();
+    const check = checkFor(server);
+    const token = await server.sign(server.payload(AUDIENCE, user, home, { exp: server.nowS() + 0.5 }));
+    server.tick(499);
+    assertCaller(await check.authenticate(bearer(token)));
+    server.tick(1);
+    assertRefused(await check.authenticate(bearer(token)), 'unauthenticated');
   });
 
   it('refuses a token that is not valid yet, with no clock tolerance', async () => {
@@ -269,7 +295,7 @@ describe('fetching the keys', () => {
     createTokenCheck({ audience: AUDIENCE, trustedIssuers: [{ issuer: 'https://a.test/', keysUrl: 'https://a.test:443/some/where/jwks.json', claims }] });
   });
 
-  it('fetches afresh after 10 minutes, so a withdrawn key stops working', async () => {
+  it('fetches afresh at 5 minutes, so a withdrawn key stops working', async () => {
     const server = await fakeKeyServer();
     const check = checkFor(server);
     const oldKey = server.state.currentKeyId;
@@ -287,25 +313,83 @@ describe('fetching the keys', () => {
     assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home)))));
   });
 
-  it('keeps the last keys working for up to an hour while the issuer is unreachable, then fails as an internal error', async () => {
+  it('keeps the last keys working until they are 10 minutes old while the issuer is unreachable, then fails as an internal error', async () => {
     const server = await fakeKeyServer();
     const check = checkFor(server);
     const fetchedAt = server.state.clock;
-    assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home)))));
+    const now = async () => check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home))));
+    assertCaller(await now());
     server.state.down = true;
 
-    for (const at of [KEYS_REFRESH_AFTER_MS, 30 * 60_000, KEYS_DROPPED_AFTER_MS - 1]) {
+    for (const at of [KEYS_REFRESH_AFTER_MS, 8 * 60_000, KEYS_DROPPED_AFTER_MS - 1]) {
       server.state.clock = fetchedAt + at;
-      assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home)))));
+      assertCaller(await now());
     }
 
     server.tick(1);
-    await assert.rejects(check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home)))), IssuerKeysUnavailableError);
+    await assert.rejects(now(), IssuerKeysUnavailableError);
+    server.tick(60 * 60_000);
+    await assert.rejects(now(), IssuerKeysUnavailableError);
 
     // Once the issuer is back, the next allowed fetch restores the check.
     server.state.down = false;
     server.tick(KEY_FETCH_COOLDOWN_MS);
+    assertCaller(await now());
+  });
+
+  it('stops a withdrawn key within 10 minutes even if every fetch since has failed', async () => {
+    const server = await fakeKeyServer();
+    const check = checkFor(server);
+    const oldKey = server.state.currentKeyId;
+    const signedWithOld = async () => check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home), oldKey)));
+    assertCaller(await signedWithOld());
+    server.withdrawKey(oldKey);
+    server.state.down = true;
+    for (let minutes = 1; minutes < 10; minutes++) {
+      server.tick(60_000);
+      assertCaller(await signedWithOld());
+    }
+    server.tick(60_000);
+    await assert.rejects(signedWithOld(), IssuerKeysUnavailableError);
+  });
+
+  it('names the key address and nothing from the token when it cannot tell', async () => {
+    const server = await fakeKeyServer();
+    const check = checkFor(server);
     assertCaller(await check.authenticate(bearer(await server.sign(server.payload(AUDIENCE, user, home)))));
+    const forged = await server.sign(server.payload(AUDIENCE, user, home), 'made-up-key');
+    const error = await check.authenticate(bearer(forged)).then(
+      () => assert.fail('expected it to reject'),
+      (e: unknown) => e as Error,
+    );
+    assert.ok(error instanceof IssuerKeysUnavailableError);
+    assert.equal(error.name, 'IssuerKeysUnavailableError');
+    assert.ok(error.message.includes(server.keysUrl));
+    for (const secret of ['made-up-key', user, home, forged]) assert.ok(!error.message.includes(secret));
+  });
+
+  it('refuses a token whose published key is unusable, rather than failing', async () => {
+    const server = await fakeKeyServer();
+    const weak = generateKeyPairSync('rsa', { modulusLength: 1024 });
+    const strong = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const jwk = (key: KeyObject, kid: string) => ({ ...key.export({ format: 'jwk' }), kid, alg: 'RS256', use: 'sig' });
+    const keys = [
+      jwk(weak.publicKey, 'weak'),
+      { kty: 'RSA', kid: 'broken', alg: 'RS256', n: '!!', e: 'AQAB' },
+      jwk(strong.privateKey, 'private'),
+      jwk(weak.publicKey, 'shared'),
+      jwk(strong.publicKey, 'shared'),
+    ];
+    const check = checkFor(server, { fetch: (async () => new Response(JSON.stringify({ keys }))) as typeof fetch });
+    // jose won't sign with a weak key either, so sign with node:crypto.
+    const signed = (kid: string, key: KeyObject) => {
+      const text = [{ alg: 'RS256', kid }, server.payload(AUDIENCE, user, home)].map((part) => base64url(JSON.stringify(part))).join('.');
+      return bearer(`${text}.${sign('sha256', Buffer.from(text), key).toString('base64url')}`);
+    };
+    for (const kid of ['weak', 'broken', 'private', 'shared']) assertRefused(await check.authenticate(signed(kid, weak.privateKey)), 'unauthenticated');
+    assertRefused(await check.authenticate(signed('private', strong.privateKey)), 'unauthenticated');
+    // The weak key beside it doesn't stop the good one.
+    assertCaller(await check.authenticate(signed('shared', strong.privateKey)));
   });
 
   it('fails a token whose key cannot be fetched while the issuer is unreachable as an internal error, not unauthenticated', async () => {

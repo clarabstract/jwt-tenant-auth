@@ -1,38 +1,57 @@
-import { logAuthenticateFailure, type FailureLogger } from './failure-log.ts';
-import type { AuthenticateResult } from './types.ts';
+import { logFailedCheck, withoutTokens } from './failure-log.ts';
+import type { Authenticated, AuthenticateResult, CheckFailed, FailureLogger, Refused } from './types.ts';
+
+const REFUSALS: ReadonlySet<unknown> = new Set<Refused['outcome']>(['unauthenticated', 'badInput', 'notAllowed']);
 
 /**
- * A token check's result as a surface answers it: the caller, a refusal to
- * answer in the surface's own form, or `internal` for a check that threw or
- * gave something that is neither (already logged; answer it as an internal
- * error, never as unauthenticated).
- */
-export type CallerOrRefusal = AuthenticateResult | { ok: false; outcome: 'internal' };
-
-const REFUSALS = new Set(['unauthenticated', 'badInput', 'notAllowed']);
-
-/**
- * Runs one token check (`authenticate` or `authenticateInTenant`, called by
- * `check`) and sorts its result. A check that throws is logged with
- * `logAuthenticateFailure`; a result that is neither a caller (with its
- * tenants) nor a refusal with a message is logged at error. Both come back as
- * `internal`. `context` goes into those log lines.
+ * Runs one check and gives its result, with a check that throws
+ * turned into `internal`. Never rejects because the check did.
+ *
+ * A caller or a refusal comes back as it is and isn't logged. A check
+ * that throws, or gives something that is neither, is logged with
+ * `context` among the details: at `error`, except
+ * `IssuerKeysUnavailableError`, which anyone can cause with a forged
+ * token. That one is logged at `warn`, at most once every 30 seconds
+ * in the process, and each such line's details have a `suppressed`
+ * count of the ones left out since the line before. No token is ever
+ * logged.
  */
 export async function callerOrRefusal(
   check: () => Promise<AuthenticateResult>,
   logger: FailureLogger,
   context: Record<string, unknown> = {},
-): Promise<CallerOrRefusal> {
-  let result: AuthenticateResult;
+): Promise<AuthenticateResult | CheckFailed> {
+  let result: unknown;
   try {
     result = await check();
   } catch (error) {
-    logAuthenticateFailure(logger, error, context);
+    logFailedCheck(logger, error, context);
     return { ok: false, outcome: 'internal' };
   }
-  if (result?.ok === true && result.caller !== null && typeof result.caller === 'object' && Array.isArray(result.tenants)) return result;
-  if (result?.ok === false && REFUSALS.has(result.outcome) && typeof result.message === 'string') return result;
+  if (isAuthenticated(result) || isRefused(result)) return result;
   const { ok, outcome } = (result ?? {}) as { ok?: unknown; outcome?: unknown };
-  logger.error('authenticate returned something that is neither a caller nor a refusal', { ...context, ok, outcome });
+  logger.error('authenticate returned something that is neither a caller nor a refusal', {
+    ...context,
+    ok: typeof ok === 'boolean' ? ok : typeof ok,
+    outcome: typeof outcome === 'string' ? withoutTokens(outcome) : typeof outcome,
+  });
   return { ok: false, outcome: 'internal' };
+}
+
+function isAuthenticated(result: unknown): result is Authenticated {
+  const { ok, caller } = (result ?? {}) as Partial<Authenticated>;
+  return (
+    ok === true &&
+    typeof caller === 'object' &&
+    caller !== null &&
+    typeof caller.userId === 'string' &&
+    typeof caller.tenantId === 'string' &&
+    Array.isArray(caller.roles) &&
+    Array.isArray(caller.scopes)
+  );
+}
+
+function isRefused(result: unknown): result is Refused {
+  const { ok, outcome, message, tenants } = (result ?? {}) as Partial<Refused>;
+  return ok === false && REFUSALS.has(outcome) && typeof message === 'string' && (tenants === undefined || Array.isArray(tenants));
 }

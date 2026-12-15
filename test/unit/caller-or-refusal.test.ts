@@ -20,15 +20,15 @@ function memoryLogger() {
 const caller = { userId: 'u', tenantId: 't', roles: [], scopes: [] };
 
 describe('callerOrRefusal', () => {
-  it('gives back a caller with its tenants, and each refusal with its message, logging nothing', async () => {
+  it('gives back a caller, and each refusal with its message, logging nothing', async () => {
     const logger = memoryLogger();
     const results: AuthenticateResult[] = [
-      { ok: true, caller, tenants: ['t'] },
+      { ok: true, caller },
       { ok: false, outcome: 'unauthenticated', message: 'No token.' },
       { ok: false, outcome: 'badInput', message: 'Choose a tenant.', tenants: ['a', 'b'] },
       { ok: false, outcome: 'notAllowed', message: 'Not your tenant.' },
     ];
-    for (const result of results) assert.deepEqual(await callerOrRefusal(async () => result, logger), result);
+    for (const result of results) assert.equal(await callerOrRefusal(async () => result, logger), result);
     assert.deepEqual(logger.entries, []);
   });
 
@@ -48,11 +48,37 @@ describe('callerOrRefusal', () => {
   });
 
   it('makes anything that is neither a caller nor a refusal internal, logged at error', async () => {
-    const odd = [undefined, null, {}, { ok: true }, { ok: true, caller }, { ok: true, caller: null, tenants: [] }, { ok: false, outcome: 'other', message: 'x' }, { ok: false, outcome: 'badInput' }];
+    const odd = [undefined, null, {}, { ok: true }, { ok: true, caller: null }, { ok: true, caller: {} }, { ok: true, caller: { ...caller, tenantId: undefined } }, { ok: true, caller: { ...caller, roles: 'ADMIN' } }, { ok: 1, caller }, 'x', 42, { ok: false, outcome: 'other', message: 'x' }, { ok: false, outcome: 'badInput' }, { ok: false, outcome: 'badInput', message: 'x', tenants: 'a' }, { ok: false, outcome: 'internal' }];
     for (const result of odd) {
       const logger = memoryLogger();
       assert.deepEqual(await callerOrRefusal(async () => result as never, logger), { ok: false, outcome: 'internal' }, JSON.stringify(result));
+      assert.equal(logger.entries[0]?.level, 'error');
       assert.equal(logger.entries[0]?.message, 'authenticate returned something that is neither a caller nor a refusal');
     }
+  });
+
+  it('turns a check that throws before it gives a promise into internal too', async () => {
+    const check = (() => {
+      throw new TypeError('not a promise');
+    }) as never;
+    assert.deepEqual(await callerOrRefusal(check, memoryLogger()), { ok: false, outcome: 'internal' });
+  });
+
+  it('never logs a token, wherever a failed check left one', async () => {
+    const token = `${Buffer.from('{"alg":"RS256"}').toString('base64url')}.eyJzdWIiOiJ4In0.c2lnbmF0dXJl`;
+    const loop = new Error(`loop ${token}`);
+    loop.cause = loop;
+    const thrown = [new Error(`bad header: Bearer ${token}`, { cause: new Error(token) }), `Bearer ${token}`, { token }, [token], loop, new Error('bearer opaque-token-value')];
+    const named = new Error(`keys for ${token}`);
+    named.name = 'IssuerKeysUnavailableError';
+    for (const error of [...thrown, named]) {
+      const logger = memoryLogger();
+      assert.deepEqual(await callerOrRefusal(() => Promise.reject(error), logger), { ok: false, outcome: 'internal' });
+      assert.equal(logger.entries.length, 1);
+      assert.doesNotMatch(JSON.stringify(logger.entries), /eyJ|c2lnbmF0dXJl|opaque-token/);
+    }
+    const logger = memoryLogger();
+    await callerOrRefusal(async () => ({ ok: token, outcome: token }) as never, logger);
+    assert.doesNotMatch(JSON.stringify(logger.entries), /eyJ/);
   });
 });
