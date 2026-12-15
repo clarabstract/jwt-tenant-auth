@@ -13,12 +13,25 @@ const FETCH_TIMEOUT_MS = 5_000;
 const MAX_KEY_SET_BYTES = 256 * 1024;
 
 /**
- * The service can't tell whether a token is good: its issuer's keys can't be
- * fetched, or the key it names may be new. This is the service's problem (or
- * the issuer's), not the token's, so it is thrown, never reported as an
- * unauthenticated caller. The caller may retry and shouldn't log in again.
+ * The service can't tell whether a token is good. The caller may
+ * retry and shouldn't log in again, so it's an internal error and
+ * never `unauthenticated`. The token names a trusted issuer, and one
+ * of these holds:
  *
- * The message names the issuer's key address and nothing from the token.
+ * - The issuer's keys can't be fetched, and there are none less than
+ *   10 minutes old.
+ * - The token names a key that isn't among the last ones fetched, and
+ *   they can't be fetched again now: the issuer can't be reached, or
+ *   the last fetch was under 30 seconds ago, so the key may be new.
+ *
+ * A key that is missing from keys fetched for that very call is not
+ * new, and the token is refused as `unauthenticated`.
+ *
+ * The message names the issuer's key address and nothing from the
+ * token.
+ *
+ * Leaves to the surfaces answering it as an internal error, in their
+ * own form.
  */
 export class IssuerKeysUnavailableError extends Error {
   override readonly name = 'IssuerKeysUnavailableError';

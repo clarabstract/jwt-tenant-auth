@@ -80,6 +80,16 @@ stack, at most once every 30 seconds across the process; the next line's
 `suppressed` count says how many were left out. `logger` is anything with
 `error(message, details?)` and `warn(message, details?)`.
 
+No token is ever logged: anything in the form of a signed JWT, and whatever
+follows `Bearer`, is replaced by `[token]` in all the text in the line,
+`context` and the names of its fields included. Text joined to a token by
+letters, digits, `_`, `-` or dots goes with it. Of `context`, strings,
+numbers, bigints, booleans, `null`, `undefined`, arrays and plain objects
+are logged, at most five levels deep, and an error by its name, message,
+stack and causes. Anything else, such as a `Headers` or a `URL`, is logged
+only as its `typeof`. Other secrets, such as a cookie, aren't recognised:
+keep them out of `context`.
+
 ## Exports
 
 From `jwt-tenant-auth`: `createTokenCheck`, `callerOrRefusal`,
@@ -110,13 +120,16 @@ interface TokenCheckSettings {
     claims: { provider: 'auth0'; namespace: string };
   }[];
   mode?: string;                          // 'development' or 'test', exactly; else production
-  now?: () => number;                     // ms since the epoch; for tests
+  now?: () => number;                     // the system clock, ms since the epoch; for tests
+  elapsed?: () => number;                 // ms since any fixed moment, never going back; for tests
   fetch?: typeof fetch;                   // for tests (a fake key server)
 }
 ```
 
-The settings are plain JSON apart from the two test hooks, so a host can
-pass them straight through from a service's settings file.
+The settings are plain JSON apart from the three test hooks, so a host can
+pass them straight through from a service's settings file. `elapsed`
+defaults to `now` when that is given, which then mustn't go back either, or
+else to a clock that setting the system clock doesn't change.
 `createTokenCheck` throws a `TypeError` for settings that can't work: no
 audience, no issuers, an issuer listed twice, an issuer or key URL not
 allowed in the mode, a key URL on another origin (scheme, host, port) than
@@ -211,7 +224,9 @@ held in a `Map`, never a plain object.
   hours and 5 minutes ahead, and at most that long after `iat`; the 5
   minutes keep an issuer's 24-hour tokens valid when this service's clock
   runs a little behind. `nbf`, if present, must not be in the future.
-  There is no other clock tolerance.
+  There is no other clock tolerance. These times are judged by the system
+  clock once the keys are there, so a token that expires while its issuer's
+  keys are being fetched is refused.
 - Verification uses [jose](https://github.com/panva/jose) 6.2.19 or a later 6.x (a caret range, so fixes arrive with `npm update`)
   (`jwtVerify`, `createLocalJWKSet`).
 
@@ -224,7 +239,8 @@ with an unknown key ID. Here:
 
 - At most one key fetch per issuer every 30 seconds, whatever the reason
   (first use, refresh, unknown key ID) and whether it worked. Requests
-  that arrive together share one fetch.
+  that arrive together share one fetch. The 30 seconds are elapsed time,
+  which setting the system clock doesn't change.
 - A key ID the cached set doesn't have triggers a refetch, within that
   limit. A token naming an unknown key before the limit allows another
   fetch throws `IssuerKeysUnavailableError` (the key may be new), also
@@ -232,14 +248,21 @@ with an unknown key ID. Here:
   fetches: found, it verifies normally; still not found, it is refused as
   `unauthenticated` and the limit starts again. A token whose unknown key
   is not in the keys fetched for that very request is refused as
-  `unauthenticated`, since the key isn't new.
+  `unauthenticated`, since the key isn't new. If the request only joined a
+  fetch already running, it throws `IssuerKeysUnavailableError` instead: the
+  key may have been published since the issuer answered.
 - A token naming a published key ID with an algorithm that key isn't for
   is refused as `unauthenticated`: its key isn't new, so it triggers no
   refetch.
 - Keys are fetched again on first use at 5 minutes old, and are never used
   from 10 minutes old, whether or not the issuer can be reached, so a key
   the issuer withdraws stops working within 10 minutes. A key's age counts
-  from when its fetch began.
+  from when its fetch began, and is the elapsed time or the time the system
+  clock shows, whichever is longer. So setting the clock back never makes a
+  key last longer or causes a fetch, and time the machine spent suspended
+  counts. Setting it forward can make keys too old early; until the 30
+  seconds allow another fetch, a request that needs them then throws
+  `IssuerKeysUnavailableError`.
 - While an issuer can't be reached (any failed fetch: network error,
   non-200, junk), the keys last fetched keep working until they are 10
   minutes old; after that the check throws `IssuerKeysUnavailableError`. A
@@ -294,7 +317,7 @@ it. A token check that already has its keys may accept its tokens for up to
 10 minutes after the issuer closes or restarts.
 
 The 30-second fetch limit applies to local keys too, so a test that rotates
-keys moves the token check's `now` hook forward:
+keys moves the token check's `now` hook forward, and `elapsed` follows it:
 
 ```ts
 let clock = Date.now();

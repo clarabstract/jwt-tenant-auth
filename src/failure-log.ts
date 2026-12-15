@@ -38,17 +38,27 @@ export function logFailedCheck(logger: FailureLogger, error: unknown, context: R
   });
 }
 
+/** A run of base64url parts joined by dots, which is what a JWT is. */
+const DOTTED_RUN = /(?<![\w-])[\w-]+(?:\.[\w-]+)+/g;
+/** How a JSON object with anything in it starts: JSON allows white space around the brace, and decoders drop a byte order mark. */
+const JSON_OBJECT_START = /^\uFEFF?[\t\n\r ]*\{[\t\n\r ]*"/;
+
 /** Text with anything that looks like a bearer token or a JWT taken out. */
 export function withoutTokens(text: string): string {
   return (
     text
-      // A whole JWT. Its parts start with `{` and then a quote or white space,
-      // which encode as `ey` or `ew`. It may follow a percent-encoded character.
-      .replace(/(?:(?<![\w-])|(?<=%[\da-f]{2}))e[wy][\w-]{6,}\.e[wy][\w-]{6,}\.[\w-]*/gi, '[token]')
+      // A JWT's claims are a JSON object in a part after the first. They are
+      // looked for there, since a dot always marks where that part starts,
+      // while other text may run straight into the header.
+      .replace(DOTTED_RUN, (run) => (run.split('.').slice(1).some(isJsonObject) ? '[token]' : run))
       // The start of one that was cut short.
       .replace(/\beyJ[\w-]*\.[\w.-]*/g, '[token]')
       .replace(/\b(Bearer) +[^\s"',]+/gi, '$1 [token]')
   );
+}
+
+function isJsonObject(part: string): boolean {
+  return JSON_OBJECT_START.test(Buffer.from(part, 'base64url').toString('utf8'));
 }
 
 /** A caller's context, safe to log: see `callerOrRefusal`. */

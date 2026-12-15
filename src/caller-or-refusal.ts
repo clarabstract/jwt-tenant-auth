@@ -13,8 +13,16 @@ const REFUSALS: ReadonlySet<unknown> = new Set<Refused['outcome']>(['unauthentic
  * `IssuerKeysUnavailableError`, which anyone can cause with a forged
  * token. That one is logged at `warn`, at most once every 30 seconds
  * in the process, and each such line's details have a `suppressed`
- * count of the ones left out since the line before. No token is ever
- * logged.
+ * count of the ones left out since the line before.
+ * No token is ever logged: anything in the form of a signed JWT, and
+ * whatever follows `Bearer`, is taken out of all the text in the
+ * line, `context` and the names of its fields included. In `context`,
+ * strings, numbers, bigints, booleans, `null`, `undefined`, arrays
+ * and plain objects are logged, at most five levels deep, and an
+ * error by its name, message, stack and causes. Anything else, such
+ * as a `Headers` or a `URL`, is logged only as its `typeof`. Other
+ * secrets, such as a cookie, aren't recognised: keep them out of
+ * `context`.
  */
 export async function callerOrRefusal(
   check: () => Promise<AuthenticateResult>,

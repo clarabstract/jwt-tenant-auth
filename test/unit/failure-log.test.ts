@@ -72,8 +72,8 @@ describe('logging a check that failed', () => {
 describe('keeping tokens out of the log', () => {
   const b64 = (text: string) => Buffer.from(text).toString('base64url');
   const SIGNATURE = 'c2lnbmF0dXJlLW9mLXRoZS10b2tlbg';
-  const tokenOf = (open: string) => `${b64(`${open}alg":"RS256","kid":"k"}`)}.${b64(`${open}sub":"someone"}`)}.${SIGNATURE}`;
-  const token = tokenOf('{"');
+  const tokenOf = (header: string, claims: string) => `${b64(`${header}"alg":"RS256","kid":"k"}`)}.${b64(`${claims}"sub":"someone"}`)}.${SIGNATURE}`;
+  const token = tokenOf('{', '{');
 
   /** Everything the logger got, at full depth: JSON shows a `Headers` as `{}`. */
   const shown = (entries: unknown) => inspect(entries, { depth: Infinity, showHidden: true, maxStringLength: Infinity, maxArrayLength: Infinity });
@@ -141,23 +141,38 @@ describe('keeping tokens out of the log', () => {
     assert.equal((logger.entries[0]!.details?.['error'] as { name: string }).name, 'Failed [token]');
   });
 
-  it('recognises a token whose JSON has white space after the brace', async () => {
-    for (const open of ['{"', '{ "', '{\n"', '{\r\n"', '{\t"']) {
-      const spaced = tokenOf(open);
-      for (const before of ['', 'Bearer ', '/x?t=', 'Bearer%20']) {
+  const opens = ['', ' ', '\n', '\r\n', '\t', ' '.repeat(50), '\uFEFF'].flatMap((before) => ['', ' ', '\n'].map((after) => `${before}{${after}`));
+  for (const header of opens) {
+    it(`takes out a token whose header starts ${JSON.stringify(header)}, whatever its claims start with and whatever is around it`, async () => {
+      for (const claims of opens) {
+        const spaced = tokenOf(header, claims);
+        const texts = ['', 'Bearer ', 'Bearer%20', '?t=', '%3D', '"', 'token_', 'a.b.'].flatMap((before) =>
+          ['', '.', '&x=1', '.txt'].map((after) => before + spaced + after),
+        );
         const logger = memoryLogger();
-        await failWith(logger, new Error(before + spaced), { path: before + spaced });
-        const text = shown(logger.entries);
-        for (const part of spaced.split('.')) assert.ok(!text.includes(part), `${JSON.stringify(open)} after ${JSON.stringify(before)}: ${text}`);
+        await failWith(logger, new Error('broken'), { texts });
+        const logged = logger.entries[0]!.details!['texts'] as string[];
+        assert.equal(logged.length, texts.length);
+        for (const [i, text] of logged.entries()) {
+          for (const part of spaced.split('.')) assert.ok(!text.includes(part), `${JSON.stringify(claims)}: ${texts[i]} became ${text}`);
+        }
       }
-    }
-  });
+    });
+  }
 
   it('leaves ordinary text and addresses alone', async () => {
-    const logger = memoryLogger();
-    const text = 'GET https://eyes.example.test/.well-known/jwks.json failed';
-    await failWith(logger, new Error(text), { path: text });
-    assert.equal(logger.entries[0]!.details?.['path'], text);
-    assert.equal((logger.entries[0]!.details?.['error'] as { message: string }).message, text);
+    const texts = [
+      'https://eyes.example.test/.well-known/jwks.json',
+      'https://www.eyeglasses.com/a.b.c',
+      'https://example.eu.auth0.com/',
+      'node_modules/jose/dist/webapi/jwt/verify.js',
+      '10.20.30.40',
+    ];
+    for (const text of [...texts, `GET ${texts[0]} failed`]) {
+      const logger = memoryLogger();
+      await failWith(logger, new Error(text), { path: text });
+      assert.equal(logger.entries[0]!.details?.['path'], text);
+      assert.equal((logger.entries[0]!.details?.['error'] as { message: string }).message, text);
+    }
   });
 });
