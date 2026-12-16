@@ -99,12 +99,14 @@ value after the word `Bearer`, is replaced by `[token]` in all the text in
 the line, `context` and the names of its fields included. Text joined to a
 JWT by letters, digits, `_`, `-` or dots goes with it. White space, quotes,
 `:`, `=`, `+` and percent-encoded characters may stand between `Bearer` and
-its value, and the value ends at white space, a quote or a comma. Of
-`context`, strings, numbers, bigints, booleans, `null`, `undefined`, arrays
-and plain objects are logged, at most five levels deep, and an error by its
-name, message, stack and causes. Anything else, such as a `Headers` or a
-`URL`, is logged only as its `typeof`. Other secrets, such as a cookie,
-aren't recognised: keep them out of `context`.
+its value, and the value ends at white space, a quote or a comma. Where the
+name of a field in `context` ends in `Bearer`, in any case, and the field
+holds text, that text counts as following the word. Of `context`, strings,
+numbers, bigints, booleans, `null`, `undefined`, arrays and plain objects
+are logged, at most five levels deep, and an error by its name, message,
+stack and causes. Anything else, such as a `Headers` or a `URL`, is logged
+only as its `typeof`. Other secrets, such as a cookie, aren't recognised:
+keep them out of `context`.
 
 ## Exports
 

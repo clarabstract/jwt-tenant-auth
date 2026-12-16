@@ -167,14 +167,56 @@ describe('keeping tokens out of the log', () => {
     return logger.entries[0]!.details!['text'];
   }
 
-  for (const between of [' ', '   ', '\t', '\n', '\r\n', ':', ': ', '=', '+', '%20', '%09', ' "', " '", ' \\"', '":"']) {
+  const separators = [' ', '   ', '\t', '\n', '\r\n', ':', ': ', '=', '+', '%20', '%09', ' "', " '", ' \\"', '":"'];
+  const values = ['SECRETopaque', 'SECRET.a_b~c+d/e-f=='];
+  for (const between of separators) {
     it(`takes out the value after Bearer and ${JSON.stringify(between)}`, async () => {
-      for (const value of ['SECRETopaque', 'SECRET.a_b~c+d/e-f==']) {
+      for (const value of values) {
         for (const bearer of ['Bearer', 'bearer', 'BEARER']) {
           for (const before of ['', '"', '%22', '%3D', '_', 'Authorization: ']) {
             assert.equal(await logged(before + bearer + between + value), `${before}${bearer} [token]`);
           }
         }
+      }
+    });
+  }
+
+  for (const first of separators) {
+    it(`takes the word Bearer for the word again, not for the value, after Bearer and ${JSON.stringify(first)}`, async () => {
+      for (const second of separators) {
+        for (const value of values) {
+          for (const bearer of ['Bearer', 'bearer']) {
+            for (const text of [bearer + first + bearer + second + value, bearer + first + bearer + second + bearer + first + value]) {
+              assert.equal(await logged(text), `${bearer} [token]`, JSON.stringify(text));
+            }
+          }
+        }
+      }
+    });
+  }
+
+  it('takes out a value that only starts with Bearer, and leaves what ends a repeated one', async () => {
+    assert.equal(await logged('Bearer BearerSECRET'), 'Bearer [token]');
+    assert.equal(await logged('Bearer Bearer, x'), 'Bearer [token], x');
+    assert.equal(await logged('Bearer Bearer'), 'Bearer [token]');
+  });
+
+  const bearerFields: [Record<string, unknown>, Record<string, unknown>][] = [
+    [{ Bearer: 'SECRETopaque' }, { Bearer: '[token]' }],
+    [{ bearer: 'SECRETopaque two' }, { bearer: '[token] two' }],
+    [{ auth: { 'X-Bearer': 'Bearer SECRETopaque' } }, { auth: { 'X-Bearer': '[token]' } }],
+    [{ list: [{ BEARER: 'SECRETopaque' }] }, { list: [{ BEARER: '[token]' }] }],
+    ...[{ bearer: '' }, { bearer: true }, { scheme: 'Bearer', method: 'GET' }].map((same): [Record<string, unknown>, Record<string, unknown>] => [same, same]),
+  ];
+  for (const [context, expected] of bearerFields) {
+    it(`logs the context ${JSON.stringify(context)} as ${JSON.stringify(expected)}`, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: (clock += 1e9) }); // so the warn limit never hides a line
+      for (const [error, level] of [[new Error('broken'), 'error'], [unavailableNow(), 'warn']] as const) {
+        const logger = memoryLogger();
+        await failWith(logger, error, context);
+        assert.equal(logger.entries[0]!.level, level);
+        const { error: _error, suppressed: _suppressed, ...rest } = logger.entries[0]!.details!;
+        assert.deepEqual(rest, expected);
       }
     });
   }
@@ -195,6 +237,70 @@ describe('keeping tokens out of the log', () => {
         assert.equal(logger.entries.length, 1);
         assert.equal((logger.entries[0]!.details!['error'] as { message: string }).message, typeof message);
       }
+    }
+  });
+
+  for (const field of ['name', 'message', 'stack', 'cause']) {
+    it(`logs a failure with an error whose ${field} throws when it is read`, async (t) => {
+      t.mock.timers.enable({ apis: ['Date'], now: clock });
+      const throwing = (error: Error) =>
+        Object.defineProperty(error, field, {
+          get() {
+            throw new Error('SECRETthrown');
+          },
+        });
+      const cases: { error: unknown; context?: Record<string, unknown>; level: 'error' | 'warn' }[] = [
+        { error: throwing(new Error('broken')), level: 'error' },
+        // Without a name to tell it by, it is a failure like any other.
+        { error: throwing(unavailableNow()), level: field === 'name' ? 'error' : 'warn' },
+        { error: new Error('outer', { cause: throwing(new Error('broken')) }), level: 'error' },
+        { error: new Error('outer'), context: { failure: throwing(new Error('broken')), list: [throwing(unavailableNow())] }, level: 'error' },
+        { error: unavailableNow(), context: { failure: throwing(new Error('broken')) }, level: 'warn' },
+      ];
+      for (const { error, context, level } of cases) {
+        const logger = memoryLogger();
+        t.mock.timers.setTime((clock += 1e9)); // so the warn limit never hides a line
+        assert.deepEqual(await callerOrRefusal(() => Promise.reject(error), logger, context), { ok: false, outcome: 'internal' });
+        assert.deepEqual(logger.entries.map((entry) => entry.level), [level]);
+        assert.ok(!shown(logger.entries).includes('SECRETthrown'));
+      }
+    });
+  }
+
+  it('logs the word unreadable for each field that throws', async () => {
+    const error = new Error('broken');
+    for (const field of ['name', 'message', 'stack', 'cause']) {
+      Object.defineProperty(error, field, {
+        get() {
+          throw new Error('SECRETthrown');
+        },
+      });
+    }
+    const logger = memoryLogger();
+    await failWith(logger, error);
+    assert.deepEqual(logger.entries[0]!.details!['error'], { name: 'unreadable', message: 'unreadable', stack: 'unreadable', cause: { thrown: 'unreadable' } });
+  });
+
+  it('reads each field of an error once, and logs that reading', async (t) => {
+    t.mock.timers.enable({ apis: ['Date'], now: (clock += 1e9) });
+    for (const name of ['Error', 'IssuerKeysUnavailableError']) {
+      const reads: Record<string, number> = {};
+      const error = new Error('broken');
+      for (const [field, value] of Object.entries({ name, message: 'first', stack: 'first', cause: 'first' })) {
+        Object.defineProperty(error, field, {
+          get() {
+            reads[field] = (reads[field] ?? 0) + 1;
+            return reads[field] === 1 ? value : 'SECRETsecond';
+          },
+        });
+      }
+      const logger = memoryLogger();
+      await failWith(logger, error);
+      assert.equal(logger.entries.length, 1);
+      const details = logger.entries[0]!.details!['error'] as Record<string, unknown>;
+      assert.equal(details['name'], name);
+      assert.equal(details['message'], 'first');
+      assert.ok(Object.values(reads).every((count) => count === 1), JSON.stringify(reads));
     }
   });
 

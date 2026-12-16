@@ -22,6 +22,9 @@ const REFUSALS: ReadonlySet<unknown> = new Set<Refused['outcome']>(['unauthentic
  * space, quotes, `:`, `=`, `+` and percent-encoded characters may
  * stand between `Bearer` and its value, and the value ends at white
  * space, a quote or a comma.
+ * Where the name of a field in `context` ends in `Bearer`, in any
+ * case, and the field holds text, that text counts as following the
+ * word.
  * In `context`, strings, numbers, bigints, booleans, `null`,
  * `undefined`, arrays and plain objects are logged, at most five
  * levels deep, and an error by its name, message, stack and causes.
