@@ -16,9 +16,11 @@ components:
       - the Tenant-Id header as how a request names its tenant
       - the tenant a request may run in
       - the default tenant the token marks
+      - the list of tenants a valid token gives, beside the caller
       - refusing a token with no user, no tenant or a stray default
       - checking for the user before the tenant
-      - moving a caller into another tenant its token lists
+      - giving the caller in any tenant its token lists, when a call
+        names one
       - the scopes handed on with the caller
       - turning a check's result into a caller or a refusal
       - logging a check that failed, without flooding the log
@@ -70,7 +72,8 @@ connections:
     to: components.jwt-tenant-auth
     uses:
       - authenticate a request's headers
-      - move the caller into a tenant a tool call names
+      - get the caller in the tenant a tool call names
+      - get the tenants the token lists, for the tenant argument
     contract-owner: components.jwt-tenant-auth
   rest-authenticates:
     from: components.rest-surface
@@ -87,6 +90,13 @@ connections:
     to: components.auth0
     uses: [fetch the published signing keys]
     contract-owner: components.auth0
+  auth-follows-caller-shape:
+    from: components.jwt-tenant-auth
+    to: components.graphql-command-runner
+    uses:
+      - the shape of a caller, with IDs in wire form and with roles
+        and scopes always lists
+    contract-owner: components.graphql-command-runner
   stub-follows-claims-mapping:
     from: components.auth0-membership-stub
     to: components.jwt-tenant-auth

@@ -14,12 +14,16 @@ auth:
     tenant. A request that names none runs in the tenant the token
     marks as the default, or in its only tenant; if the token lists
     several and marks none, the call is refused as bad input. A
-    token that carries a user but lists no tenant, or marks a
-    default it doesn't list, is refused as not allowed. The caller's
-    roles are those the token lists for that tenant that the
-    service's schema declares. Any other role name is dropped,
-    whatever it looks like, and never makes the token invalid. Roles
-    that aren't given as a list count as none for that tenant.
+    tenant the token lists twice, in different letter case, counts
+    as not listed. What is left is then never taken as the only
+    tenant: a request that names none, with no default marked, is
+    refused as bad input. A token that carries a user but lists no
+    tenant, or marks a default it doesn't list, is refused as not
+    allowed. The caller's roles are those the token lists for that
+    tenant that the service's schema declares. Any other role name
+    is dropped, whatever it looks like, and never makes the token
+    invalid. Roles that aren't given as a list count as none for
+    that tenant.
   refused-before-body: >
     Someone without a valid token can't reach a service's request
     parsers or make it do meaningful work. Nothing they send beyond
@@ -29,12 +33,13 @@ auth:
     no tenant.
   scope-by-effect: >
     A query needs the service's read scope, and a mutation needs its
-    write scope, whether it writes or destroys. Neither scope
-    implies the other, and a scope counts only when the token grants
-    exactly that name. A call without the scope it needs is refused
-    as not allowed, whatever the caller's roles, and changes
-    nothing. Over MCP that refusal is the challenge that names the
-    missing scope.
+    write scope, whether it writes or destroys. A scope is named
+    after the service: its name, a colon, then read or write.
+    Neither implies the other, and a scope counts only when the
+    token grants exactly that name. A call without the scope it
+    needs is refused as not allowed, whatever the caller's roles,
+    and changes nothing. Over MCP that refusal is the challenge that
+    names the missing scope.
   valid-token: >
     Only a caller holding a token that one of the service's trusted
     issuers issued for this service, and that is still in date, can

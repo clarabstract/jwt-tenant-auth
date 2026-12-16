@@ -44,11 +44,20 @@ TokenCheck:
     drop at 10 minutes; exp at most 24 h 5 min ahead and after iat;
     asymmetric algorithms only; one key fetch per 30 s; other badly
     shaped claims give less access, never unauthenticated; a key's age
-    is the longer of elapsed and system clock time, the 30 s elapsed
+    is the longer of elapsed and system clock time, the 30 s elapsed;
+    the tenant list, IDs only, each once and frozen, is given only
+    beside a caller and in the refusal for a tenant not named, which
+    has a kind of its own; an ID is lowercased before any use, and a
+    tenant listed twice in different case isn't listed, and what is
+    left is never taken as the only tenant: nobody but the one who
+    made the request picks from the list, even from a list of one; a
+    role entry that isn't a string is left out, never converted, and
+    never a reason to refuse
   why: >-
     a writer's fault must not pick the tenant, a leaked key must stop
     working soon whatever happens to the clock, and an old token must
-    not bring back old roles
+    not bring back old roles; only a checked token may tell which
+    tenants it lists, and one ID must never pass for another
   checked:
     - spec/api.d.ts
     - src/claims.ts:113-131
@@ -73,8 +82,11 @@ callerOrRefusal:
   specialist: security
   decision: >-
     tokens are taken out of everything logged, context and field names
-    included; objects that can't be cleaned are logged by type only,
-    and other secrets are the caller's to keep out
+    included; a signed JWT is recognised by decoding its claims, not
+    by its first letters; the value after Bearer ends at white space,
+    a quote or a comma; objects that can't be cleaned are logged by
+    type only, and other secrets are the caller's to keep out; a
+    result whose tenants aren't a list is a failed check
   why: >-
     a logged token works for whoever reads the log until it expires,
     and one place can prevent that for every surface

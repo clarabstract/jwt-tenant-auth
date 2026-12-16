@@ -113,19 +113,19 @@
         "decided": {
           "value": "partly",
           "origin": "specialist",
-          "why": "Validity, key timing and clock handling decided by the specialist; tenant picking, outcomes and the split with callers are the agent's"
+          "why": "The specialist decided validity, keys, the tenant list and the duplicate-case rule; the agent added the outcome name, the caller split and when a surface may read on"
         },
         "uncertainty": {
           "value": "medium",
-          "why": "Dropping undeclared roles is left to each surface, and settings listing the declared roles is an alternative nobody mentioned"
+          "why": "Letting tenant-naming surfaces read on is a draft awaiting agreement, and each surface still drops undeclared roles with no alternative weighed"
         },
         "impact": {
           "value": "high",
-          "why": "The contract all five surfaces build on, guarding the tenant wall at high stakes"
+          "why": "The contract all five surfaces and the command runner build on, guarding the tenant wall at high stakes"
         },
         "leverage": {
           "value": "high",
-          "why": "Which tenant a request runs in and which component drops roles are functionality and general architecture"
+          "why": "Whether MCP works for multi-tenant users, how refusals are told apart and who drops roles are functionality and architecture"
         }
       },
       "specialist": null,
@@ -163,7 +163,7 @@
         "decided": {
           "value": "partly",
           "origin": "specialist",
-          "why": "The specialist decided taking tokens out of logs; log levels, the 30 s warn throttle and the internal outcome are the agent's"
+          "why": "The specialist decided token scrubbing, including where a Bearer value ends, and which results count as failed; log levels, the warn throttle and the internal outcome are the agent's"
         },
         "uncertainty": {
           "value": "low",
