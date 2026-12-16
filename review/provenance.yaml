@@ -84,9 +84,12 @@ callerOrRefusal:
     tokens are taken out of everything logged, context and field names
     included; a signed JWT is recognised by decoding its claims, not
     by its first letters; the value after Bearer ends at white space,
-    a quote or a comma; objects that can't be cleaned are logged by
-    type only, and other secrets are the caller's to keep out; a
-    result whose tenants aren't a list is a failed check
+    a quote or a comma, and the text of a context field whose name
+    ends in Bearer counts as one; a repeated Bearer is the word, not
+    the value; what an unreadable error field throws is never logged;
+    objects that can't be cleaned are logged by type only, and other
+    secrets are the caller's to keep out; a result whose tenants
+    aren't a list is a failed check
   why: >-
     a logged token works for whoever reads the log until it expires,
     and one place can prevent that for every surface
@@ -95,7 +98,7 @@ callerOrRefusal:
     - src/failure-log.ts
     - src/caller-or-refusal.ts
     - README.md
-  date: 2026-12-15
+  date: 2026-12-16
 startLocalIssuer:
   origin: specialist
   specialist: security
