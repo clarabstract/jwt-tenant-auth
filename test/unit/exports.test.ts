@@ -35,7 +35,7 @@ describe('Auth0CallerClaims', () => {
       const now = Math.floor(Date.now() / 1000);
       const token = await issuer.signToken({ iss: issuer.issuer, aud: 'x', iat: now, exp: now + 60, ...claims });
       const check = main.createTokenCheck({ mode: 'test', audience: 'x', trustedIssuers: [issuer.trustedIssuer] });
-      assert.deepEqual(await check.authenticate(bearer(token)), { ok: true, caller: { userId: user, tenantId: work, roles: [], scopes: [] } });
+      assert.deepEqual(await check.authenticate(bearer(token)), { ok: true, caller: { userId: user, tenantId: work, roles: [], scopes: [] }, tenants: [home, work] });
     } finally {
       await issuer.close();
     }

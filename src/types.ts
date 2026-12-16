@@ -161,14 +161,22 @@ export interface Caller {
   readonly userId: WireId;
   readonly tenantId: WireId;
   /**
-   * Every role name the token lists for this tenant, as written, in
-   * the token's order, without repeats. Names the service's schema
-   * doesn't declare are still here.
+   * `roles` holds the role names the token lists for the caller's
+   * tenant. An entry that isn't a string is left out: it is never
+   * converted to a string, and never a reason to refuse the token or
+   * the call. Every entry that is a string is passed on unchanged,
+   * whether or not a service declares it. When the token gives the
+   * roles as anything but a list, `roles` is an empty list. An empty
+   * list grants nothing.
+   *
+   * The names are in the token's order, and one listed twice, written
+   * exactly the same, is given once.
    */
   readonly roles: readonly string[];
   /**
    * Every scope the token grants, as written, in the token's order,
-   * without repeats. None is implied by another.
+   * without repeats. None is implied by another. Always a list, and
+   * empty when the token grants none.
    */
   readonly scopes: readonly string[];
 }
@@ -177,9 +185,57 @@ export interface Caller {
 export interface Authenticated {
   readonly ok: true;
   readonly caller: Caller;
+  /**
+   * Every tenant the token lists, the caller's own included, in the
+   * token's order and each once. Only their IDs, never the roles held
+   * there. The list is frozen.
+   *
+   * For showing the tenants or choosing one. An operation runs in
+   * `caller.tenantId` and no other. To run one elsewhere, get the
+   * caller there from `authenticateInTenant`, which gives the roles
+   * held in that tenant.
+   */
+  readonly tenants: readonly WireId[];
 }
 
-/** A request that may not run. */
+/**
+ * A request that may not run until it names its tenant. Tell it by
+ * its `outcome`, never by its `message`.
+ *
+ * The token and its user have passed every check here, and only the
+ * tenant is missing. So a surface whose requests can name a tenant
+ * outside the headers, as an MCP tool call does in an argument, may
+ * read on. It can offer `tenants` as the choices, and gets the caller
+ * from `authenticateInTenant` once a tenant is named. Until then no
+ * operation runs, and one that names no tenant is answered as bad
+ * input. Any other surface answers bad input at once.
+ */
+export interface TenantNotNamed {
+  readonly ok: false;
+  /**
+   * - `tenantNotNamed`: the token is valid, but the request names no
+   *   tenant, the token marks no default, and it lists several, or
+   *   lists one after another was left out for being listed twice in
+   *   different case.
+   */
+  readonly outcome: 'tenantNotNamed';
+  /** As for `Refused`. */
+  readonly message: string;
+  /**
+   * The tenants to choose from: every one the token lists, as in
+   * `Authenticated`.
+   *
+   * Only tenants that count as listed, so it may hold just one. It is
+   * for whoever made the request to choose from: never pick one for
+   * them, even when there is only one.
+   */
+  readonly tenants: readonly WireId[];
+}
+
+/**
+ * A request that may not run, for any other reason. It says nothing
+ * of the tenants the token lists.
+ */
 export interface Refused {
   readonly ok: false;
   /**
@@ -187,7 +243,7 @@ export interface Refused {
    * - `notAllowed`: the token is valid, but lists no tenant, or not
    *   the one asked for, or marks a default it doesn't list.
    * - `badInput`: the token is valid, but the request names its
-   *   tenant badly, or has to name one and doesn't.
+   *   tenant badly.
    */
   readonly outcome: 'unauthenticated' | 'notAllowed' | 'badInput';
   /**
@@ -195,16 +251,13 @@ export interface Refused {
    * from the token or the request. The wording may change.
    */
   readonly message: string;
-  /**
-   * There only when naming a tenant would cure the refusal: the
-   * request names none, and the token lists several and marks no
-   * default. Every tenant the token lists, in the token's order.
-   */
-  readonly tenants?: readonly WireId[];
 }
 
 /** What a token check found. */
-export type AuthenticateResult = Authenticated | Refused;
+export type AuthenticateResult =
+  | Authenticated
+  | TenantNotNamed
+  | Refused;
 
 /**
  * One service's token check. Both checks read only the
@@ -231,14 +284,27 @@ export type AuthenticateResult = Authenticated | Refused;
  * **Who the caller is.** Read from a valid token's claims, in this
  * order. The first that applies is the result:
  *
- * 1. The user claim is missing or isn't a `WireId`:
- *    `unauthenticated`.
+ * 1. The user claim is missing or isn't an ID: `unauthenticated`.
  * 2. No tenant is listed: `notAllowed`. A tenants claim that isn't a
- *    JSON object, or that has any key that isn't a `WireId`, lists
- *    none.
+ *    JSON object, or that has any key that isn't an ID, lists none.
+ *    When two keys are the same ID in different case, neither counts,
+ *    and the token doesn't list that tenant.
+ *    What is left is then never taken as the only tenant: a request
+ *    that names none runs in the default, or is `tenantNotNamed` if
+ *    the token marks none.
+ *    If nothing is left, no tenant is listed, so it's `notAllowed`.
  * 3. The default claim is there and isn't a listed tenant:
  *    `notAllowed`.
  * 4. Otherwise the request's tenant is picked, as each check says.
+ *
+ * An ID, in a claim or in a request, is a `WireId` once its letters
+ * `A` to `Z` are made lowercase. That is done before it is compared,
+ * looked up or handed on, so every ID in a result is a `WireId`. No
+ * other character is changed or read as another.
+ *
+ * Only a request that passes 1 to 3 can be told the tenants its token
+ * lists, and only by `Authenticated` and `TenantNotNamed`. Both
+ * lists leave out a tenant listed twice in different case.
  *
  * Roles that aren't a list count as none for that tenant, and an
  * entry in the list that isn't a string is dropped. A `scope` claim
@@ -269,7 +335,8 @@ export type AuthenticateResult = Authenticated | Refused;
  * system clock alone.
  *
  * Leaves to its callers: answering in each surface's own form,
- * reading no body before the check has passed, dropping the roles the
+ * reading no body before the result is an `Authenticated`, or a
+ * `TenantNotNamed` where that type allows it, dropping the roles the
  * schema doesn't declare, and checking that the caller has the scope
  * and role an operation needs.
  */
@@ -277,13 +344,13 @@ export interface TokenCheck {
   /**
    * The caller a request's headers speak for. The tenant is the one
    * the `Tenant-Id` header names, or else the token's default, or
-   * else the only one the token lists.
+   * else the only one the token lists, unless another was left out
+   * for being listed twice in different case.
    *
-   * The header's value is a `WireId`, with uppercase letters accepted
-   * as their lowercase. One that isn't, an empty one or one sent
-   * twice included, is `badInput`. A tenant the token doesn't list is
-   * `notAllowed`. When no tenant is named, several are listed and
-   * none is the default, the result is `badInput` with `tenants`.
+   * A header whose value isn't an ID, an empty one or one sent twice
+   * included, is `badInput`. A tenant the token doesn't list is
+   * `notAllowed`. When no tenant is named and none can be picked as
+   * above, the result is `tenantNotNamed`.
    *
    * @throws {IssuerKeysUnavailableError} (by rejecting) When it can't
    * tell whether the token is good.
@@ -296,7 +363,8 @@ export interface TokenCheck {
    *
    * A `tenantId` or a `Tenant-Id` header in the wrong form is
    * `badInput`, and so is a header that names another tenant than
-   * `tenantId`. A tenant the token doesn't list is `notAllowed`.
+   * `tenantId`. A tenant the token doesn't list is `notAllowed`. The
+   * result is never `tenantNotNamed`.
    *
    * @throws {IssuerKeysUnavailableError} (by rejecting) When it can't
    * tell whether the token is good.

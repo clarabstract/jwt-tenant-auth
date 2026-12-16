@@ -23,9 +23,10 @@ describe('callerOrRefusal', () => {
   it('gives back a caller, and each refusal with its message, logging nothing', async () => {
     const logger = memoryLogger();
     const results: AuthenticateResult[] = [
-      { ok: true, caller },
+      { ok: true, caller, tenants: ['t', 'b'] },
       { ok: false, outcome: 'unauthenticated', message: 'No token.' },
-      { ok: false, outcome: 'badInput', message: 'Choose a tenant.', tenants: ['a', 'b'] },
+      { ok: false, outcome: 'tenantNotNamed', message: 'Choose a tenant.', tenants: ['a', 'b'] },
+      { ok: false, outcome: 'badInput', message: 'Malformed.' },
       { ok: false, outcome: 'notAllowed', message: 'Not your tenant.' },
     ];
     for (const result of results) assert.equal(await callerOrRefusal(async () => result, logger), result);
@@ -48,7 +49,8 @@ describe('callerOrRefusal', () => {
   });
 
   it('makes anything that is neither a caller nor a refusal internal, logged at error', async () => {
-    const odd = [undefined, null, {}, { ok: true }, { ok: true, caller: null }, { ok: true, caller: {} }, { ok: true, caller: { ...caller, tenantId: undefined } }, { ok: true, caller: { ...caller, roles: 'ADMIN' } }, { ok: 1, caller }, 'x', 42, { ok: false, outcome: 'other', message: 'x' }, { ok: false, outcome: 'badInput' }, { ok: false, outcome: 'badInput', message: 'x', tenants: 'a' }, { ok: false, outcome: 'internal' }];
+    const tenants = ['t'];
+    const odd = [undefined, null, {}, { ok: true }, { ok: true, caller: null, tenants }, { ok: true, caller: {}, tenants }, { ok: true, caller: { ...caller, tenantId: undefined }, tenants }, { ok: true, caller: { ...caller, roles: 'ADMIN' }, tenants }, { ok: 1, caller, tenants }, { ok: true, caller }, { ok: true, caller, tenants: 't' }, 'x', 42, { ok: false, outcome: 'other', message: 'x' }, { ok: false, outcome: 'badInput' }, { ok: false, outcome: 'tenantNotNamed', message: 'x' }, { ok: false, outcome: 'tenantNotNamed', message: 'x', tenants: 'a' }, { ok: false, outcome: 'tenantNotNamed', tenants }, { ok: false, outcome: 'internal' }];
     for (const result of odd) {
       const logger = memoryLogger();
       assert.deepEqual(await callerOrRefusal(async () => result as never, logger), { ok: false, outcome: 'internal' }, JSON.stringify(result));

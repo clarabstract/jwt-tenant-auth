@@ -1,5 +1,5 @@
 import { cleanedContext, logFailedCheck, withoutTokens } from './failure-log.ts';
-import type { Authenticated, AuthenticateResult, CheckFailed, FailureLogger, Refused } from './types.ts';
+import type { Authenticated, AuthenticateResult, CheckFailed, FailureLogger, Refused, TenantNotNamed } from './types.ts';
 
 const REFUSALS: ReadonlySet<unknown> = new Set<Refused['outcome']>(['unauthenticated', 'badInput', 'notAllowed']);
 
@@ -7,7 +7,9 @@ const REFUSALS: ReadonlySet<unknown> = new Set<Refused['outcome']>(['unauthentic
  * Runs one check and gives its result, with a check that throws
  * turned into `internal`. Never rejects because the check did.
  *
- * A caller or a refusal comes back as it is and isn't logged. A check
+ * A caller or a refusal comes back as it is and isn't logged: an
+ * `Authenticated`, a `TenantNotNamed` or a `Refused` with every field
+ * its type has, and with a list wherever the type has one. A check
  * that throws, or gives something that is neither, is logged with
  * `context` among the details: at `error`, except
  * `IssuerKeysUnavailableError`, which anyone can cause with a forged
@@ -39,7 +41,7 @@ export async function callerOrRefusal(
     logFailedCheck(logger, error, context);
     return { ok: false, outcome: 'internal' };
   }
-  if (isAuthenticated(result) || isRefused(result)) return result;
+  if (isAuthenticated(result) || isTenantNotNamed(result) || isRefused(result)) return result;
   const { ok, outcome } = (result ?? {}) as { ok?: unknown; outcome?: unknown };
   logger.error('authenticate returned something that is neither a caller nor a refusal', {
     ...cleanedContext(context),
@@ -50,7 +52,7 @@ export async function callerOrRefusal(
 }
 
 function isAuthenticated(result: unknown): result is Authenticated {
-  const { ok, caller } = (result ?? {}) as Partial<Authenticated>;
+  const { ok, caller, tenants } = (result ?? {}) as Partial<Authenticated>;
   return (
     ok === true &&
     typeof caller === 'object' &&
@@ -58,11 +60,17 @@ function isAuthenticated(result: unknown): result is Authenticated {
     typeof caller.userId === 'string' &&
     typeof caller.tenantId === 'string' &&
     Array.isArray(caller.roles) &&
-    Array.isArray(caller.scopes)
+    Array.isArray(caller.scopes) &&
+    Array.isArray(tenants)
   );
 }
 
+function isTenantNotNamed(result: unknown): result is TenantNotNamed {
+  const { ok, outcome, message, tenants } = (result ?? {}) as Partial<TenantNotNamed>;
+  return ok === false && outcome === 'tenantNotNamed' && typeof message === 'string' && Array.isArray(tenants);
+}
+
 function isRefused(result: unknown): result is Refused {
-  const { ok, outcome, message, tenants } = (result ?? {}) as Partial<Refused>;
-  return ok === false && REFUSALS.has(outcome) && typeof message === 'string' && (tenants === undefined || Array.isArray(tenants));
+  const { ok, outcome, message } = (result ?? {}) as Partial<Refused>;
+  return ok === false && REFUSALS.has(outcome) && typeof message === 'string';
 }

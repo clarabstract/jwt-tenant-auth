@@ -125,7 +125,7 @@ describe('a running local issuer', () => {
 
   it('issues tokens the token check accepts, as the caller asked for', async () => {
     const result = await checkFor(issuer).authenticate(bearer(await issuer.issueToken(request({ scopes: ['read', 'write'], defaultTenant: home }))));
-    assert.deepEqual(result, { ok: true, caller: { userId: user, tenantId: home, roles: ['MEMBER'], scopes: ['read', 'write'] } });
+    assert.deepEqual(result, { ok: true, caller: { userId: user, tenantId: home, roles: ['MEMBER'], scopes: ['read', 'write'] }, tenants: [home] });
   });
 
   it('puts iat and a 300-second exp in by default, and no default tenant', async () => {

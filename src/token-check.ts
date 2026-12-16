@@ -1,6 +1,6 @@
 import { decodeJwt, decodeProtectedHeader, errors, jwtVerify, type JWTPayload, type JWTVerifyOptions } from 'jose';
 import { claimsReaderFor, type ClaimsReader, type TokenIdentity } from './claims.ts';
-import { normalizeRequestedId } from './ids.ts';
+import { wireIdOf } from './ids.ts';
 import { createIssuerKeys, IssuerKeysUnavailableError, type IssuerKeys, type IssuerKeysOptions } from './issuer-keys.ts';
 import { isLoopbackHost, runModeOf, type RunMode } from './mode.ts';
 import type { AuthenticateResult, Caller, Refused, RequestHeaders, TokenCheck, TokenCheckSettings } from './types.ts';
@@ -41,7 +41,7 @@ const MESSAGES = {
   tenantNotListed: 'Not allowed: the token does not list the caller in that tenant.',
   noTenants: 'Not allowed: the token lists no tenant for the caller.',
   strayDefault: 'Not allowed: the token marks a default tenant it does not list.',
-  chooseTenant: 'The token lists several tenants and marks none as the default; name one in the Tenant-Id header.',
+  chooseTenant: 'The request must name a tenant: the token marks none as the default.',
 } as const;
 
 interface IssuerEntry {
@@ -178,18 +178,23 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     }
   }
 
+  /** Every tenant the token lists, in its order. */
+  function tenantsOf(identity: TokenIdentity): readonly string[] {
+    return Object.freeze([...identity.tenants.keys()]);
+  }
+
   function callerIn(identity: TokenIdentity, tenantId: string): AuthenticateResult {
     const roles = identity.tenants.get(tenantId);
     if (!roles) return refuse('notAllowed', MESSAGES.tenantNotListed);
     const caller: Caller = Object.freeze({ userId: identity.userId, tenantId, roles, scopes: identity.scopes });
-    return { ok: true, caller };
+    return { ok: true, caller, tenants: tenantsOf(identity) };
   }
 
   /** The tenant the Tenant-Id header names: undefined if absent, null if malformed. */
   function namedTenant(headers: RequestHeaders): string | null | undefined {
     const named = headers.get(TENANT_HEADER);
     if (named === null || named === undefined) return undefined;
-    return normalizeRequestedId(named) ?? null;
+    return wireIdOf(named) ?? null;
   }
 
   async function authenticate(headers: RequestHeaders): Promise<AuthenticateResult> {
@@ -200,14 +205,17 @@ export function createTokenCheck(settings: TokenCheckSettings): TokenCheck {
     if (named === null) return refuse('badInput', MESSAGES.badTenant);
     if (named !== undefined) return callerIn(identity, named);
     if (identity.defaultTenant !== undefined) return callerIn(identity, identity.defaultTenant);
-    if (identity.tenants.size === 1) return callerIn(identity, identity.tenants.keys().next().value!);
-    return { ...refuse('badInput', MESSAGES.chooseTenant), tenants: Object.freeze([...identity.tenants.keys()]) };
+    const tenants = tenantsOf(identity);
+    // One that is left after another was left out isn't the token's only
+    // tenant: the request may have been meant for the other.
+    if (tenants.length === 1 && !identity.leftOutTenant) return callerIn(identity, tenants[0]!);
+    return { ok: false, outcome: 'tenantNotNamed', message: MESSAGES.chooseTenant, tenants };
   }
 
   async function authenticateInTenant(headers: RequestHeaders, tenantId: string): Promise<AuthenticateResult> {
     const identity = await verify(headers);
     if ('ok' in identity) return identity;
-    const asked = normalizeRequestedId(tenantId);
+    const asked = wireIdOf(tenantId);
     if (!asked) return refuse('badInput', MESSAGES.badTenant);
     const named = namedTenant(headers);
     if (named === null) return refuse('badInput', MESSAGES.badTenant);

@@ -1,4 +1,4 @@
-import { isWireId } from './ids.ts';
+import { wireIdOf } from './ids.ts';
 import type { Auth0ClaimsMapping } from './types.ts';
 
 /**
@@ -24,6 +24,8 @@ export interface TokenIdentity {
   userId: string;
   /** Tenant ID to its roles, never empty. A Map, so no tenant ID can reach an object prototype. */
   tenants: ReadonlyMap<string, readonly string[]>;
+  /** Whether a tenant was left out of `tenants` for being listed twice in different case. */
+  leftOutTenant: boolean;
   /** One of `tenants`. */
   defaultTenant: string | undefined;
   scopes: readonly string[];
@@ -55,35 +57,41 @@ export function claimsReaderFor(mapping: Auth0ClaimsMapping): ClaimsReader {
   return (payload) => {
     // Checked first: without a user nothing else in the token matters.
     // `sub` is never read.
-    const userId = own(payload, userIdClaim);
-    if (!isWireId(userId)) return { kind: 'noUser' };
+    const userId = wireIdOf(own(payload, userIdClaim));
+    if (userId === undefined) return { kind: 'noUser' };
 
-    const tenants = readTenants(own(payload, tenantsClaim));
+    const { tenants, leftOutTenant } = readTenants(own(payload, tenantsClaim));
     if (tenants.size === 0) return { kind: 'noTenant' };
 
     // Any default that is there and isn't a listed tenant, null included.
-    const defaultTenant = own(payload, defaultTenantClaim);
-    if (defaultTenant !== undefined && !(typeof defaultTenant === 'string' && tenants.has(defaultTenant))) {
+    const markedDefault = own(payload, defaultTenantClaim);
+    const defaultTenant = wireIdOf(markedDefault);
+    if (markedDefault !== undefined && !(defaultTenant !== undefined && tenants.has(defaultTenant))) {
       return { kind: 'strayDefault' };
     }
 
-    return { kind: 'ok', identity: { userId, tenants, defaultTenant, scopes: readScopes(own(payload, 'scope')) } };
+    return { kind: 'ok', identity: { userId, tenants, leftOutTenant, defaultTenant, scopes: readScopes(own(payload, 'scope')) } };
   };
 }
 
 /**
  * The tenants a claim lists, with their roles. A claim that isn't a JSON
- * object, or that has any key that isn't a wire ID, lists none at all.
+ * object, or that has any key that isn't an ID, lists none at all. When keys
+ * are the same ID in different case, none of them counts.
  */
-function readTenants(claim: unknown): ReadonlyMap<string, readonly string[]> {
-  const none = new Map<string, readonly string[]>();
+function readTenants(claim: unknown): Pick<TokenIdentity, 'tenants' | 'leftOutTenant'> {
+  const none = { tenants: new Map<string, readonly string[]>(), leftOutTenant: false };
   if (claim === null || typeof claim !== 'object' || Array.isArray(claim)) return none;
   const tenants = new Map<string, readonly string[]>();
-  for (const [tenantId, roles] of Object.entries(claim)) {
-    if (!isWireId(tenantId)) return none;
+  const repeated = new Set<string>();
+  for (const [key, roles] of Object.entries(claim)) {
+    const tenantId = wireIdOf(key);
+    if (tenantId === undefined) return none;
+    if (tenants.has(tenantId)) repeated.add(tenantId);
     tenants.set(tenantId, readRoles(roles));
   }
-  return tenants;
+  for (const tenantId of repeated) tenants.delete(tenantId);
+  return { tenants, leftOutTenant: repeated.size > 0 };
 }
 
 // Role names are handed on as written, whatever they look like: dropping the

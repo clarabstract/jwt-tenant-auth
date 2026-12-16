@@ -470,7 +470,7 @@ describe('claims about the caller', () => {
   });
 
   it('refuses a malformed user ID', async () => {
-    for (const userId of [user.toUpperCase(), `${user}x`, user.slice(1), 'u'.repeat(26), `8${user.slice(1)}`, 42, null, [user], { id: user }]) {
+    for (const userId of [`${user.slice(0, -1)}\u212A`, `${user}x`, user.slice(1), 'u'.repeat(26), `8${user.slice(1)}`, 42, null, [user], { id: user }]) {
       assertRefused(await withClaims({ [`${ns}user_id`]: userId }), 'unauthenticated', /no user/);
     }
   });
@@ -508,7 +508,7 @@ describe('claims about the caller', () => {
 
   it('takes a tenants map with any key that is not a wire ID as listing no tenant', async () => {
     for (const tenants of [
-      { [home.toUpperCase()]: ['ADMIN'] },
+      { [`${home.slice(0, -1)}\u212A`]: ['ADMIN'] },
       { 'not-an-id': ['ADMIN'] },
       { [home]: ['ADMIN'], '': ['MEMBER'] },
       { [home]: ['ADMIN'], [`${work}x`]: ['MEMBER'] },
@@ -533,7 +533,7 @@ describe('claims about the caller', () => {
   });
 
   it('hands on role names of any shape as written, and never refuses a token over one', async () => {
-    const odd = ['ADMIN,OWNER', '', 'admin role', 'with-dash', '1st', 'émoji🙂', '__proto__', 'constructor', 'x'.repeat(500), 'Member', 'MEMBER'];
+    const odd = ['ADMIN', ' ADMIN', 'ADMIN,OWNER', '', 'admin role', 'with-dash', '1st', 'émoji🙂', '__proto__', 'constructor', 'x'.repeat(500), 'Member', 'MEMBER'];
     const result = await withClaims({ [`${ns}tenants`]: { [home]: odd } });
     assertCaller(result);
     assert.deepEqual(result.caller.roles, odd);
@@ -566,7 +566,7 @@ describe('claims about the caller', () => {
   });
 
   it('refuses a default tenant the token does not list, malformed ones included, as not allowed', async () => {
-    for (const defaultTenant of [wireId(), home.toUpperCase(), '', null, 1, [home]]) {
+    for (const defaultTenant of [wireId(), `${home.slice(0, -1)}\u212A`, `${home} `, '', null, 1, [home]]) {
       assertRefused(await withClaims({ [`${ns}default_tenant`]: defaultTenant }), 'notAllowed', /default tenant/);
       // Even when the request names a tenant the token does list.
       assertRefused(await withClaims({ [`${ns}default_tenant`]: defaultTenant }, { 'Tenant-Id': home }), 'notAllowed', /default tenant/);
@@ -673,25 +673,51 @@ describe('the tenant the request runs in', () => {
     assert.deepEqual(result.caller.roles, ['OWNER']);
   });
 
-  it('refuses several tenants with no default and none named as bad input', async () => {
-    assertRefused(await auth({ defaultTenant: undefined }), 'badInput', /several tenants/);
+  it('gives tenantNotNamed, with the tenants, for several tenants with no default and none named', async () => {
+    const result = await auth({ defaultTenant: undefined });
+    assert.deepEqual(result, {
+      ok: false,
+      outcome: 'tenantNotNamed',
+      message: 'The request must name a tenant: the token marks none as the default.',
+      tenants: [home, work],
+    });
+    assert.ok('tenants' in result && Object.isFrozen(result.tenants));
   });
 
-  it('lists the tenants on that refusal only, never on a caller', async () => {
-    const choose = await auth({ defaultTenant: undefined });
-    assert.deepEqual(choose.ok === false && choose.tenants, [home, work]);
+  it("gives every tenant the token lists beside a caller, in the token's order, frozen and without roles", async () => {
+    const token = await a.issueToken(request({ tenants: { [work]: ['MEMBER'], [home]: ['ADMIN'] }, defaultTenant: home }));
+    for (const result of [
+      await newCheck().authenticate(bearer(token)),
+      await newCheck().authenticate(bearer(token, { 'Tenant-Id': work })),
+      await newCheck().authenticateInTenant(bearer(token), work),
+    ]) {
+      assertCaller(result);
+      assert.deepEqual(Object.keys(result).sort(), ['caller', 'ok', 'tenants']);
+      assert.deepEqual(result.tenants, [work, home]);
+      assert.ok(Object.isFrozen(result.tenants));
+    }
+  });
+
+  it('gives no tenants on any other refusal', async () => {
     const token = await a.issueToken(request());
     for (const other of [
       await auth({ defaultTenant: home }, { 'Tenant-Id': wireId() }),
       await auth({ defaultTenant: undefined }, { 'Tenant-Id': 'junk' }),
       await auth({ tenants: {}, defaultTenant: undefined }),
       await auth({ defaultTenant: wireId() }),
-      await auth({ defaultTenant: work }),
-      await newCheck().authenticateInTenant(bearer(token), work),
+      await newCheck().authenticateInTenant(bearer(token), wireId()),
+      await newCheck().authenticateInTenant(bearer(token), 'junk'),
+      await newCheck().authenticateInTenant(bearer(token, { 'Tenant-Id': home }), work),
+      await newCheck().authenticate(headers({})),
     ]) {
-      assert.equal('tenants' in other, false, JSON.stringify(other));
+      assert.deepEqual(Object.keys(other).sort(), ['message', 'ok', 'outcome'], JSON.stringify(other));
     }
-    assert.deepEqual(Object.keys(await auth({})).sort(), ['caller', 'ok']);
+  });
+
+  it('never gives tenantNotNamed when the tenant is an argument', async () => {
+    const result = await newCheck().authenticateInTenant(bearer(await a.issueToken(request({ defaultTenant: undefined }))), work);
+    assertCaller(result);
+    assert.equal(result.caller.tenantId, work);
   });
 
   it('refuses a token that lists no tenant as not allowed', async () => {
@@ -719,6 +745,87 @@ describe('the tenant the request runs in', () => {
     const result = await auth({ defaultTenant: home }, { cookie: `Tenant-Id=${work}; tenant=${work}` });
     assertCaller(result);
     assert.equal(result.caller.tenantId, home);
+  });
+});
+
+describe('IDs in uppercase', () => {
+  // Fixed, so that each has a letter: an ID of digits alone has no case.
+  const [U, A, B, C] = ['r4', 'r5', 'r6', 'r7'].map((end) => `01jdq8m2k4t9v6x3c5b7n0p2${end}`) as [string, string, string, string];
+  const upper = (id: string) => id.toUpperCase();
+
+  it('are lowercased in each of the three claims before they are compared or handed on', async () => {
+    const token = await a.issueToken(request({ userId: upper(U), tenants: { [upper(A)]: ['ADMIN'], [B]: ['MEMBER'] }, defaultTenant: upper(B) }));
+    const byDefault = await newCheck().authenticate(bearer(token));
+    assertCaller(byDefault);
+    assert.equal(byDefault.caller.userId, U);
+    assert.equal(byDefault.caller.tenantId, B);
+    assert.deepEqual(byDefault.tenants, [A, B]);
+    for (const named of [A, upper(A)]) {
+      for (const result of [await newCheck().authenticate(bearer(token, { 'Tenant-Id': named })), await newCheck().authenticateInTenant(bearer(token), named)]) {
+        assertCaller(result);
+        assert.equal(result.caller.tenantId, A);
+        assert.deepEqual(result.caller.roles, ['ADMIN']);
+      }
+    }
+    const marked = await a.issueToken(request({ tenants: { [upper(A)]: ['ADMIN'], [B]: [] }, defaultTenant: A }));
+    const result = await newCheck().authenticate(bearer(marked));
+    assertCaller(result);
+    assert.equal(result.caller.tenantId, A);
+  });
+
+  /** Puts A's two entries, in both orders, around the others in every way that keeps the others' order. */
+  function listings(others: readonly string[]): Record<string, string[]>[] {
+    const out: Record<string, string[]>[] = [];
+    for (const [first, second] of [[A, upper(A)], [upper(A), A]] as const) {
+      for (let i = 0; i <= others.length; i++) {
+        for (let j = i; j <= others.length; j++) {
+          const keys = [...others.slice(0, i), first, ...others.slice(i, j), second, ...others.slice(j)];
+          out.push(Object.fromEntries(keys.map((key) => [key, ['MEMBER']])));
+        }
+      }
+    }
+    return out;
+  }
+
+  type Expected = { caller: string } | { outcome: string; tenants?: string[] };
+  const cases: { also: string[]; marked?: string; named?: string; expected: Expected }[] = [
+    { also: [B], expected: { outcome: 'tenantNotNamed', tenants: [B] } },
+    { also: [B], named: B, expected: { caller: B } },
+    { also: [B], named: A, expected: { outcome: 'notAllowed' } },
+    { also: [B], marked: B, expected: { caller: B } },
+    ...[A, upper(A)].flatMap((marked) => [undefined, A, B].map((named) => ({ also: [B], marked, ...(named ? { named } : {}), expected: { outcome: 'notAllowed' } }))),
+    { also: [B, C], expected: { outcome: 'tenantNotNamed', tenants: [B, C] } },
+    ...[undefined, A, upper(A), B].flatMap((marked) =>
+      [undefined, A, B].map((named) => ({ also: [], ...(marked ? { marked } : {}), ...(named ? { named } : {}), expected: { outcome: 'notAllowed' } })),
+    ),
+  ];
+  const nameOf = (id?: string) => (id === undefined ? 'none' : id === A ? 'a' : id === upper(A) ? 'A' : id === B ? 'b' : 'c');
+  for (const { also, marked, named, expected } of cases) {
+    const wanted = 'caller' in expected ? `runs in ${nameOf(expected.caller)}` : expected.outcome;
+    it(`a listed twice in different case, also listed [${also.map(nameOf)}], default ${nameOf(marked)}, named ${nameOf(named)}: ${wanted}`, async () => {
+      for (const tenants of listings(also)) {
+        const token = await a.issueToken(request({ tenants, defaultTenant: marked }));
+        const results = [await newCheck().authenticate(bearer(token, named ? { 'Tenant-Id': named } : {}))];
+        if (named) results.push(await newCheck().authenticateInTenant(bearer(token), named));
+        for (const result of results) {
+          if ('caller' in expected) {
+            assertCaller(result);
+            assert.equal(result.caller.tenantId, expected.caller);
+            assert.deepEqual(result.tenants, also);
+          } else {
+            assertRefused(result, expected.outcome);
+            assert.deepEqual('tenants' in result ? result.tenants : undefined, expected.tenants);
+          }
+        }
+      }
+    });
+  }
+
+  it('leave a token that lists one tenant, once, to run there', async () => {
+    const result = await newCheck().authenticate(bearer(await a.issueToken(request({ tenants: { [upper(B)]: ['MEMBER'] }, defaultTenant: undefined }))));
+    assertCaller(result);
+    assert.equal(result.caller.tenantId, B);
+    assert.deepEqual(result.tenants, [B]);
   });
 });
 

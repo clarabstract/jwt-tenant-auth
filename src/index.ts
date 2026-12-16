@@ -14,6 +14,7 @@ export type {
   FailureLogger,
   Refused,
   RequestHeaders,
+  TenantNotNamed,
   TokenCheck,
   TokenCheckSettings,
   TrustedIssuer,

@@ -37,20 +37,33 @@ const tokenCheck = createTokenCheck({
 });
 
 const result = await tokenCheck.authenticate(request.headers); // anything with get(name)
-if (result.ok) result.caller; // { userId, tenantId, roles, scopes }
-else result.outcome; // 'unauthenticated' | 'badInput' | 'notAllowed', with a message safe to send
+if (result.ok) result.caller; // { userId, tenantId, roles, scopes }, with result.tenants beside it
+else if (result.outcome === 'tenantNotNamed') result.tenants; // the tenants to choose from
+else result.outcome; // 'unauthenticated' | 'badInput' | 'notAllowed'; every refusal has a message safe to send
 ```
 
-Only one refusal carries `result.tenants`, every tenant the token lists in
-its order: a token that lists several tenants, marks no default and meets a
-request that names none. A tenant argument cures that one, so a surface can
-tell it apart and an MCP surface can offer the argument.
+`result.tenants` is the IDs of every tenant the token lists, in its order,
+in a frozen list and without the roles held there. It is for showing the
+tenants or choosing one: an operation runs in `caller.tenantId` and no
+other.
+
+`tenantNotNamed` means that the token and its user are fine, and only the
+tenant is missing: the request names none, the token marks no default, and
+no single tenant can be taken as its only one. A surface whose requests can
+name a tenant outside the headers, as an MCP tool call does in an argument,
+may read on, offer `tenants` as the choices, and get the caller from
+`authenticateInTenant` once one is named. Until then no operation runs, and
+one that names no tenant is answered as bad input. Any other surface
+answers bad input at once. Never pick from the list for whoever made the
+request, even when it holds one tenant. No other refusal says anything of
+the token's tenants.
 
 `authenticateInTenant(headers, tenantId)` runs the same token check, then
 gives the caller in `tenantId` if the token lists it: this is how an MCP
 tool call's tenant argument moves the caller into another of its tenants.
 If the request's `Tenant-Id` header is malformed or names a different
 tenant, the result is `badInput`; a header naming the same tenant is fine.
+The result is never `tenantNotNamed`.
 
 Both reject only with `IssuerKeysUnavailableError`, for the service's own
 faults, never for a bad token: a trusted issuer's keys can't be fetched, or
@@ -61,7 +74,7 @@ surface reports it as an internal error, not `unauthenticated`.
 `callerOrRefusal(check, logger, context?)` is how every surface and the host
 take a token check's result: it runs `check` (a call to `authenticate` or
 `authenticateInTenant`) and resolves to the result itself when it is a
-caller or a refusal with a message, and to
+caller or a refusal with every field its type has, and to
 `{ ok: false, outcome: 'internal' }` when the check threw or gave anything
 else. Both of those are logged first, with `context` in the line; the
 surface then only answers the outcome in its own form.
@@ -70,6 +83,7 @@ surface then only answers the outcome in its own form.
 const result = await callerOrRefusal(() => tokenCheck.authenticate(headers), logger, { method, path });
 if (result.ok) /* run as result.caller */;
 else if (result.outcome === 'internal') /* a masked internal error */;
+else if (result.outcome === 'tenantNotNamed') /* bad input, or read on for a tenant argument */;
 else /* refuse with result.outcome and result.message */;
 ```
 
@@ -100,7 +114,8 @@ after the namespace: `user_id`, `tenants`, `default_tenant`),
 `IssuerKeysUnavailableError`, and the types `TokenCheck`,
 `TokenCheckSettings`, `TrustedIssuer`, `Auth0ClaimsMapping`,
 `Auth0CallerClaims`, `RequestHeaders`, `AuthenticateResult`,
-`Authenticated`, `Caller`, `Refused`, `CheckFailed`, `FailureLogger`, `WireId`.
+`Authenticated`, `Caller`, `TenantNotNamed`, `Refused`, `CheckFailed`,
+`FailureLogger`, `WireId`.
 
 From `jwt-tenant-auth/local-issuer`: `startLocalIssuer` and the types
 `LocalIssuerOptions`, `LocalTokenRequest`, `LocalIssuer`.
@@ -161,7 +176,7 @@ mapping). With `https://example.org/` the claim names are
 | Claim | JSON type | Meaning |
 | --- | --- | --- |
 | `<namespace>user_id` | string | The internal user ID, wire form. Required. `sub` is never read. |
-| `<namespace>tenants` | object | Each tenant ID (wire form) the user belongs to, mapped to an array of role names. If it isn't an object, or any key isn't a wire ID, the token lists no tenant. |
+| `<namespace>tenants` | object | Each tenant ID (wire form) the user belongs to, mapped to an array of role names. If it isn't an object, or any key isn't an ID, the token lists no tenant. |
 | `<namespace>default_tenant` | string | The tenant to run in when a request names none. Optional; must be a key of the tenants map. |
 | `scope` | string | The standard space-separated scopes. If missing or not a string, no scope is granted. |
 | `iss`, `aud`, `exp`, `iat` | standard | Required. `nbf` is honoured if present. |
@@ -185,14 +200,21 @@ Example payload with namespace `https://example.org/`:
 }
 ```
 
+An ID, in a claim or in a request, has its letters `A` to `Z` made
+lowercase before it is compared, looked up or handed on, so every ID in a
+result is in lowercase wire form. No other character is changed or read as
+another.
+
 The claims are checked in this order, after the signature, issuer,
 audience and lifetime:
 
-1. No internal user ID (absent or not a lowercase wire-form ID):
-   `unauthenticated`, whatever else the token holds.
+1. No internal user ID (absent or malformed): `unauthenticated`, whatever
+   else the token holds.
 2. A user but no tenant: `notAllowed`. A tenants claim that is empty, isn't
-   a JSON object, or has any key that isn't a lowercase wire-form ID
-   (`__proto__`, `constructor` and the like included) lists no tenant.
+   a JSON object, or has any malformed key (`__proto__`, `constructor` and
+   the like included) lists no tenant. When two keys are the same ID in
+   different case, neither counts, and what is left is never taken as the
+   token's only tenant.
 3. A default tenant the token doesn't list (malformed ones included):
    `notAllowed`.
 
@@ -292,7 +314,7 @@ case-insensitive; its value may be uppercase.
 | header present but not a wire-form ID (including empty or sent twice) | | `badInput` |
 | names none | marks a default | caller in the default tenant |
 | names none | lists exactly one tenant, no default | caller in that tenant |
-| names none | lists several, no default | `badInput`, with `tenants` |
+| names none | lists several, or one after another was left out for being listed twice in different case; no default | `tenantNotNamed`, with `tenants` |
 
 The token is checked first: an invalid token is `unauthenticated` whatever
 the tenant header says.
