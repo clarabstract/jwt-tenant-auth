@@ -981,3 +981,28 @@ describe('settings', () => {
     }
   });
 });
+
+describe('a refusal without a valid token', () => {
+  it('is small and fixed, whatever the request held, so a surface can answer it in under 1 KiB', async () => {
+    const check = newCheck();
+    const now = Math.floor(Date.now() / 1000);
+    const huge = `${'a'.repeat(5000)}.${'b'.repeat(5000)}.${'c'.repeat(5000)}`;
+    const results = [
+      await check.authenticate(headers({})),
+      await check.authenticate(headers({ authorization: `Bearer ${huge}` })),
+      await check.authenticate(headers({ authorization: `Basic ${'x'.repeat(8000)}` })),
+      await check.authenticate(headers({ authorization: `Bearer ${rawToken({ alg: 'RS256', kid: 'k' }, { iss: 'x'.repeat(3000) })}` })),
+      await check.authenticate(bearer(await a.signToken(validPayload(a, { exp: now - 1 })))),
+      await check.authenticate(bearer(await a.issueToken(request({ claims: { [`${a.namespace}user_id`]: 'u'.repeat(3000) } })))),
+      await check.authenticateInTenant(headers({ authorization: `Bearer ${huge}` }), 'x'.repeat(3000)),
+    ];
+    const messages = new Set<string>();
+    for (const result of results) {
+      assertRefused(result, 'unauthenticated');
+      assert.ok(Buffer.byteLength(JSON.stringify(result)) <= 256, JSON.stringify(result));
+      if (!result.ok) messages.add(result.message);
+    }
+    // One message each for no token, a bad one, an expired one and one with no user: nothing from the request.
+    assert.equal(messages.size, 4, [...messages].join(' | '));
+  });
+});
